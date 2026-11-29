@@ -46,7 +46,7 @@ function purgeCatalogServiceSnapshots(){
 purgeCatalogServiceSnapshots();
 const APP_NAME = 'صدى العراق';
 const APP_VERSION = '4.0';
-const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261128-R21.53-ADMIN-INTERACTION-RESET-DEDUPED-LOADS-MOBILE-PERFORMANCE';
+const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261128-R21.55-FINAL-CATALOG-SERVICEKEY-INDEX-LARGE-IBM-PLEX-ADMIN-NAV-PRESERVED';
 // Keep the owner's admin identity available after packaging, but store only a scrypt hash
 // in the project. Railway variables can still explicitly override this packaged credential.
 function loadBundledAdminAuth(){
@@ -9363,8 +9363,18 @@ async function routeAPI(req,res,urlObj){
         const value=i=>settled[i]?.status==='fulfilled'?settled[i].value:null;
         const error=i=>settled[i]?.status==='rejected'?String(settled[i].reason?.message||settled[i].reason).slice(0,140):'';
         const remoteUserKeys=value(0),remoteOrders=value(1),remotePayments=value(2),resetState=value(3)||{resetAt:readJSON('stats_state.json',{resetAt:null}).resetAt||null,source:'local-fallback'};
-        const userCountWarning=error(0),orderWarning=error(1),paymentWarning=error(2),resetWarning=error(3);
-        if(!userCountWarning&&remoteUserKeys&&typeof remoteUserKeys==='object'&&!Array.isArray(remoteUserKeys))ADMIN_USERS_COUNT_CACHE={at:Date.now(),value:remoteUserKeys};
+        let userCountWarning=error(0);const orderWarning=error(1),paymentWarning=error(2),resetWarning=error(3);
+        const usersReadOk=!userCountWarning&&(remoteUserKeys===null||(remoteUserKeys&&typeof remoteUserKeys==='object'&&!Array.isArray(remoteUserKeys)));
+        const ordersReadOk=!orderWarning&&(remoteOrders===null||(remoteOrders&&typeof remoteOrders==='object'));
+        const paymentsReadOk=!paymentWarning&&(remotePayments===null||(remotePayments&&typeof remotePayments==='object'));
+        if(!usersReadOk&&!userCountWarning)userCountWarning='Firebase /users لم يُرجع كائناً صالحاً.';
+        if(!ordersReadOk&&!orderWarning){} // A malformed value is kept approximate below; no fabricated count is shown.
+        if(!paymentsReadOk&&!paymentWarning){}
+        const firebaseReadStatus={users:usersReadOk?'ok':'denied',orders:ordersReadOk?'ok':'denied',payments:paymentsReadOk?'ok':'denied'};
+        const firebaseReadFailures=[['users',userCountWarning],['orders',orderWarning],['payments',paymentWarning]].filter(([,message])=>!!message);
+        const allFirebaseReadsFailed=!usersReadOk&&!ordersReadOk&&!paymentsReadOk;
+        const anyFirebaseReadFailed=firebaseReadFailures.length>0;
+        if(usersReadOk&&remoteUserKeys&&typeof remoteUserKeys==='object'&&!Array.isArray(remoteUserKeys))ADMIN_USERS_COUNT_CACHE={at:Date.now(),value:remoteUserKeys};
         const orderMap=new Map();
         const addOrder=(o,key='')=>{if(!o||typeof o!=='object'||Array.isArray(o)||o.event)return;const id=String(o.id||o.siteOrderId||o.orderId||key);if(!id)return;const prior=orderMap.get(id)||{};orderMap.set(id,{...prior,...o});};
         for(const o of Array.isArray(localOrders)?localOrders:[])addOrder(o,o.id);
@@ -9381,12 +9391,24 @@ async function routeAPI(req,res,urlObj){
         const localNonAdmins=Object.entries(localUsers).filter(([k,u])=>u&&String(u.role||'user')!=='admin').map(([k,u])=>String(u.username||k).trim().toLowerCase()).filter(Boolean);
         const localUserKeys=new Set(localNonAdmins);
         let usersCount=localUserKeys.size,usersApproximate=true,usersCountSource='local-ledger';
-        if(remoteUserKeys&&typeof remoteUserKeys==='object'&&!Array.isArray(remoteUserKeys)){
-          const keys=Object.keys(remoteUserKeys);const knownAdmin=new Set([String(ADMIN_USER||'').toLowerCase(),...Object.entries(localUsers).filter(([,u])=>String(u?.role||'')==='admin').flatMap(([k,u])=>[String(k||'').toLowerCase(),String(u?.username||'').toLowerCase()])].filter(Boolean));
+        if(usersReadOk){
+          const keys=remoteUserKeys&&typeof remoteUserKeys==='object'&&!Array.isArray(remoteUserKeys)?Object.keys(remoteUserKeys):[];
+          const knownAdmin=new Set([String(ADMIN_USER||'').toLowerCase(),...Object.entries(localUsers).filter(([,u])=>String(u?.role||'')==='admin').flatMap(([k,u])=>[String(k||'').toLowerCase(),String(u?.username||'').toLowerCase()])].filter(Boolean));
           usersCount=keys.filter(k=>!knownAdmin.has(String(k).toLowerCase())).length;usersApproximate=false;usersCountSource='firebase-shallow-keys';
         }
-        const payload={ok:true,source:'server-firebase+hosting-ledger',users:usersCount,usersApproximate,usersCountSource,orders:orders.length,ordersApproximate:!!orderWarning,revenueIQD,revenueApproximate:!!orderWarning,pendingOrders,pendingOrdersApproximate:!!orderWarning,pendingPayments,pendingPaymentsApproximate:!!paymentWarning,statsResetAt:resetState.resetAt||null,checkedAt:nowISO(),window:{orders:orders.length,payments:Math.min(300,payMap.size)},warning:[orderWarning,paymentWarning,userCountWarning,resetWarning].filter(Boolean).join(' | ')||undefined};
-        ADMIN_DASHBOARD_RETRY_AFTER=0;
+        let payload={ok:true,source:allFirebaseReadsFailed?'local-ledger-preview':(anyFirebaseReadFailed?'server-firebase-partial':'server-firebase+hosting-ledger'),firebasePartial:anyFirebaseReadFailed,firebaseReadStatus,users:usersCount,usersApproximate,usersCountSource,orders:orders.length,ordersApproximate:!ordersReadOk,revenueIQD,revenueApproximate:!ordersReadOk,pendingOrders,pendingOrdersApproximate:!ordersReadOk,pendingPayments,pendingPaymentsApproximate:!paymentsReadOk,statsResetAt:resetState.resetAt||null,checkedAt:nowISO(),window:{orders:orders.length,payments:Math.min(300,payMap.size)},warning:[...firebaseReadFailures.map(([name,message])=>'/'+name+': '+message),resetWarning].filter(Boolean).join(' | ')||undefined};
+        if(allFirebaseReadsFailed){
+          const localPreview=previewFromLocal();
+          payload={...localPreview,warning:payload.warning||'تعذر التحقق من قراءة Firebase؛ الأرقام المحلية تقديرية فقط.',firebasePartial:true,firebaseReadStatus};
+        }
+        // Never overwrite a previously confirmed Firebase snapshot with approximate
+        // local data just because a later refresh was denied or timed out.
+        const previous=ADMIN_DASHBOARD_CACHE.value;
+        const previousConfirmed=previous&&previous.source!=='local-ledger-preview'&&!previous.usersApproximate&&!previous.ordersApproximate&&!previous.revenueApproximate&&!previous.pendingOrdersApproximate&&!previous.pendingPaymentsApproximate;
+        if(anyFirebaseReadFailed&&previousConfirmed){
+          payload={...previous,stale:true,firebasePartial:true,firebaseReadStatus,warning:'تعذر تحديث بعض مسارات Firebase؛ نعرض آخر إحصائيات مؤكدة دون استبدالها ببيانات محلية. '+payload.warning,checkedAt:previous.checkedAt};
+        }
+        ADMIN_DASHBOARD_RETRY_AFTER=anyFirebaseReadFailed?Date.now()+15000:0;
         ADMIN_DASHBOARD_CACHE={at:Date.now(),value:payload,promise:null};
         return payload;
       })();
@@ -9399,9 +9421,11 @@ async function routeAPI(req,res,urlObj){
     if(ADMIN_DASHBOARD_CACHE.value){
       const fresh=nowMs-ADMIN_DASHBOARD_CACHE.at<30000;
       const isLocalPreview=ADMIN_DASHBOARD_CACHE.value.source==='local-ledger-preview';
-      if(fresh&&!ADMIN_DASHBOARD_CACHE.promise&&!isLocalPreview)return json(res,200,{...ADMIN_DASHBOARD_CACHE.value,cached:true,stale:false,refreshing:false});
-      if((!fresh||isLocalPreview)&&!ADMIN_DASHBOARD_CACHE.promise&&nowMs>=ADMIN_DASHBOARD_RETRY_AFTER)startRefresh();
-      return json(res,200,{...ADMIN_DASHBOARD_CACHE.value,cached:true,stale:!fresh||isLocalPreview,refreshing:!!ADMIN_DASHBOARD_CACHE.promise});
+      const isPartial=ADMIN_DASHBOARD_CACHE.value.firebasePartial===true;
+      const needsRetry=isLocalPreview||isPartial;
+      if(fresh&&!ADMIN_DASHBOARD_CACHE.promise&&!needsRetry)return json(res,200,{...ADMIN_DASHBOARD_CACHE.value,cached:true,stale:false,refreshing:false});
+      if((!fresh||needsRetry)&&!ADMIN_DASHBOARD_CACHE.promise&&nowMs>=ADMIN_DASHBOARD_RETRY_AFTER)startRefresh();
+      return json(res,200,{...ADMIN_DASHBOARD_CACHE.value,cached:true,stale:!fresh||needsRetry||ADMIN_DASHBOARD_CACHE.value.stale===true,refreshing:!!ADMIN_DASHBOARD_CACHE.promise});
     }
     const preview=previewFromLocal();
     ADMIN_DASHBOARD_CACHE={at:Date.now(),value:preview,promise:null};
