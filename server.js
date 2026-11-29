@@ -46,7 +46,7 @@ function purgeCatalogServiceSnapshots(){
 purgeCatalogServiceSnapshots();
 const APP_NAME = 'صدى العراق';
 const APP_VERSION = '4.0';
-const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261128-R21.55-FINAL-CATALOG-SERVICEKEY-INDEX-LARGE-IBM-PLEX-ADMIN-NAV-PRESERVED';
+const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.56-SERVER-SERVICEKEY-ALIASES-CATALOG-INDEX';
 // Keep the owner's admin identity available after packaging, but store only a scrypt hash
 // in the project. Railway variables can still explicitly override this packaged credential.
 function loadBundledAdminAuth(){
@@ -493,17 +493,28 @@ function catalogRowGroups(row){
   if(Array.isArray(row?.groups))row.groups.forEach(add);if(Array.isArray(row?.categories))row.categories.forEach(add);add(row?.category);add(row?.section);add(row?.sectionName);return out;
 }
 
-// Service identity aliases used by legacy categoryMeta.serviceKeys records.
-// Keep the Firebase object key first, but accept stable site-side IDs as well.
+// Canonical aliases used by every category/serviceKeys resolver on the server.
+// Legacy imports and old provider adapters do not always store the Firebase key in
+// fbKey: some only keep providerServiceId, internalId, service_id, etc.  If the
+// API projection, section index and deletion logic use different alias sets, a
+// service can be present in Firebase yet disappear from the customer's category.
+const CATALOG_SERVICE_ID_FIELDS = Object.freeze([
+  'fbKey','firebaseKey','_key','key','serviceKey','siteServiceId','internalServiceId',
+  'internalId','sadaServiceId','serviceCode','id','serviceId','serviceID','catalogId',
+  'providerServiceId','providerServiceID','provider_service_id','smmpartyId','smmparty_id',
+  'sourceServiceId','sourceId','externalId','service_id'
+]);
+function catalogServiceRowAliases(row, firebaseKey=''){
+  const aliases=new Set();
+  const add=value=>{if(value!==undefined&&value!==null){const id=String(value).trim();if(id)aliases.add(id);}};
+  add(firebaseKey);
+  if(row&&typeof row==='object'&&!Array.isArray(row))for(const field of CATALOG_SERVICE_ID_FIELDS)add(row[field]);
+  return [...aliases];
+}
+// Keep the Firebase object key first, then all stable IDs from the service row.
 function catalogServiceIdentitySet(servicesValue){
   const ids=new Set();
-  for(const [key,row] of Object.entries(catalogObject(servicesValue))){
-    if(key)ids.add(String(key));
-    if(!row||typeof row!=='object')continue;
-    for(const field of ['fbKey','siteServiceId','internalServiceId','sadaServiceId','serviceCode','id']){
-      const value=row[field];if(value!==undefined&&value!==null&&String(value).trim())ids.add(String(value).trim());
-    }
-  }
+  for(const [key,row] of Object.entries(catalogObject(servicesValue)))for(const alias of catalogServiceRowAliases(row,key))ids.add(alias);
   return ids;
 }
 function catalogFrontendPlatformId(value){
@@ -520,7 +531,7 @@ function catalogProjectServiceMemberships(servicesValue,metaValue){
   const addAlias=(alias,key)=>{const id=String(alias??'').trim();if(!id)return;const list=aliasIndex.get(id)||[];if(!list.includes(key))list.push(key);aliasIndex.set(id,list);};
   for(const [key,row] of Object.entries(services)){
     addAlias(key,key);if(!row||typeof row!=='object')continue;
-    for(const field of ['fbKey','siteServiceId','internalServiceId','sadaServiceId','serviceCode','id'])addAlias(row[field],key);
+    for(const alias of catalogServiceRowAliases(row,key))addAlias(alias,key);
   }
   const extraGroups=new Map(),extraPlatforms=new Map();
   const addTo=(map,key,value)=>{if(!map.has(key))map.set(key,[]);const values=map.get(key);if(value&&!values.includes(value))values.push(value);};
@@ -637,7 +648,7 @@ function catalogSectionIndexForPlatform(platformValue){
   const services={...catalogObject(readJSON('services.json',{})),...catalogObject(readAdminFreeServices()),...catalogObject(readAdminManualServices())};
   const catalogSettings=catalogObject(readJSON('catalog_settings.json',{}));
   const deletedSectionNames=new Set(Object.values(catalogObject(catalogSettings.catalogDeletedSections)).map(row=>normalizeCatalogLabel(row?.normalizedName||row?.name||'')).filter(Boolean));
-  const serviceAliasIndex=new Map();for(const [serviceKey,row] of Object.entries(services)){for(const alias of [serviceKey,row?.fbKey,row?.siteServiceId,row?.internalServiceId,row?.sadaServiceId,row?.serviceCode,row?.id]){const id=String(alias??'').trim();if(!id)continue;const list=serviceAliasIndex.get(id)||[];if(!list.includes(serviceKey))list.push(serviceKey);serviceAliasIndex.set(id,list);}}
+  const serviceAliasIndex=new Map();for(const [serviceKey,row] of Object.entries(services)){for(const alias of catalogServiceRowAliases(row,serviceKey)){const list=serviceAliasIndex.get(alias)||[];if(!list.includes(serviceKey))list.push(serviceKey);serviceAliasIndex.set(alias,list);}}
   // A category's explicit platform membership is more specific than the service's
   // execution network. This prevents a group moved to Instagram from leaking into Sada Iraq
   // merely because another group on the same service belongs there.

@@ -1,5 +1,7 @@
-صدى العراق 4.0 — الإصدار R21.53
-معرّف البناء: SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261128-R21.53-ADMIN-INTERACTION-RESET-DEDUPED-LOADS-MOBILE-PERFORMANCE
+صدى العراق 4.0 — الإصدار R21.56
+معرّف البناء: SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.56-SERVER-SERVICEKEY-ALIASES-CATALOG-INDEX
+
+R21.56 يوحّد معرّفات الخدمات البديلة بين فهرس Firebase وفهرس الأقسام وإسقاط كتالوج العميل، بما يشمل providerServiceId وservice_id وinternalId. راجع RELEASE_REPORT_AR.md لنتائج الاختبارات وحدود اعتماد Firebase الإنتاجي.
 
 هذه الحزمة مبنية على مسار الاستعادة R21.48 وتحتفظ بإصلاحات الإصدارات السابقة حتى R21.52. أعيد تنظيم طبقة التنقل الأساسية في لوحة الإدارة لتقليل تكرار التهيئة والتحميل، دون تغيير مخطط قاعدة البيانات أو حذف بيانات المشروع.
 
