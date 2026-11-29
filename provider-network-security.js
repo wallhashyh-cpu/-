@@ -64,6 +64,9 @@ async function validateProviderUrl(raw, options = {}) {
   if (u.username || u.password) throw new Error('لا تضع بيانات دخول داخل رابط المزود؛ استخدم حقل مفتاح API.');
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   const localTest = env.NODE_ENV === 'test' && env.ALLOW_LOCAL_PROVIDER_TEST === '1';
+  // API credentials are sent in the request body. Refuse clear-text transport in
+  // production so a proxy or shared network cannot read provider credentials.
+  if (!localTest && u.protocol !== 'https:') throw new Error('Provider API credentials require HTTPS transport.');
   if (!localTest && (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || host === 'metadata.google.internal')) {
     throw new Error('عنوان المزود غير مسموح');
   }

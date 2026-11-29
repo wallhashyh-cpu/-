@@ -241,7 +241,7 @@ function purgeCatalogServiceSnapshots(){
 purgeCatalogServiceSnapshots();
 const APP_NAME = 'صدى العراق';
 const APP_VERSION = '4.0';
-const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.60-PERSISTENT-ORDER-ARCHIVE-FAST-ORDERS-WALLET-ICON';
+const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.64-PROVIDER-SECRET-HARDENING-MULTI-PROVIDER-AR-20261129';
 // Keep the owner's admin identity available after packaging, but store only a scrypt hash
 // in the project. Railway variables can still explicitly override this packaged credential.
 function loadBundledAdminAuth(){
@@ -522,6 +522,49 @@ let ADMIN_FREE_SERVICES_SYNC_AT = 0;
 let ADMIN_FREE_SERVICES_SYNC_IN_FLIGHT = null;
 const ADMIN_FREE_SERVICES_SYNC_TTL_MS = 12000;
 const SITE_SERVICE_ID_FILES = new Set(['services.json','free_services.json','manual_services.json']);
+let ORDER_LEDGER_OWNER_INDEX = null;
+let ORDER_LEDGER_INDEX_SIGNATURE = '';
+function orderLedgerFileSignature() { try { const stat=fs.statSync(path.join(DATA,'orders.json')); return String(stat.size)+':'+String(stat.mtimeMs); } catch (_) { return 'missing'; } }
+function buildOrderLedgerOwnerIndex(records) {
+  const owners = new Map();
+  for (const row of Array.isArray(records) ? records : []) {
+    if (!row || typeof row !== 'object' || row.event) continue;
+    const owner = getOrderOwner(row).trim().toLowerCase();
+    const id = getOrderIdentity(row);
+    if (!owner || !id) continue;
+    let rows = owners.get(owner);
+    if (!rows) { rows = new Map(); owners.set(owner, rows); }
+    const prior = rows.get(id) || {};
+    rows.set(id, { ...prior, ...row });
+  }
+  return owners;
+}
+function localOrderRowsForUser(username) {
+  const owner = String(username || '').trim().toLowerCase();
+  if (!owner) return [];
+  const signature = orderLedgerFileSignature();
+  if (!(ORDER_LEDGER_OWNER_INDEX instanceof Map) || signature !== ORDER_LEDGER_INDEX_SIGNATURE) {
+    ORDER_LEDGER_OWNER_INDEX = buildOrderLedgerOwnerIndex(readJSON('orders.json', []));
+    ORDER_LEDGER_INDEX_SIGNATURE = signature;
+  }
+  const rows = ORDER_LEDGER_OWNER_INDEX.get(owner);
+  return rows ? [...rows.values()] : [];
+}
+const ORDER_USER_SNAPSHOT_READ_CACHE = new Map();
+function readCachedOrderSnapshot(username) {
+  const owner = String(username || '').trim(), key = owner.toLowerCase();
+  const cached = ORDER_USER_SNAPSHOT_READ_CACHE.get(key);
+  if (cached && Date.now() - cached.at < 2500) return cached.snapshot;
+  const snapshot = ORDER_CACHE.readUserSnapshot(owner);
+  ORDER_USER_SNAPSHOT_READ_CACHE.set(key, { at: Date.now(), snapshot });
+  return snapshot;
+}
+function invalidateOrderSnapshotReadCache(rows) {
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const owner = getOrderOwner(row).trim().toLowerCase();
+    if (owner) ORDER_USER_SNAPSHOT_READ_CACHE.delete(owner);
+  }
+}
 function readJSON(file, fallback) {
   try { return JSON.parse(fs.readFileSync(path.join(DATA,file), 'utf8')); }
   catch (_) { return fallback; }
@@ -532,6 +575,12 @@ function writeJSON(file, value) {
   const tmp = target + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(value,null,2), 'utf8');
   fs.renameSync(tmp, target);
+  if (String(file) === 'orders.json') {
+    // The order page polls frequently. Keep a per-owner in-memory index in sync with
+    // the durable legacy ledger so each request does not re-read/parse all users' orders.
+    ORDER_LEDGER_OWNER_INDEX = buildOrderLedgerOwnerIndex(value);
+    ORDER_LEDGER_INDEX_SIGNATURE = orderLedgerFileSignature();
+  }
   if(SITE_SERVICE_ID_FILES.has(String(file)))SITE_SERVICE_IDS_DIRTY=true;
 }
 // Use only for updates that cannot add/remove service rows or change their ID fields (prices/status telemetry).
@@ -1738,6 +1787,7 @@ function isSadaAdminBannedAccount(user){
 }
 const SADA_ADMIN_BANNED_USERNAMES=new Set();
 const USER_BAN_STATUS_CACHE=new Map();
+const USER_BAN_STATUS_INFLIGHT=new Map();
 const USER_BAN_STATUS_TTL_MS=1800;
 async function verifyCurrentUserBanStatus(username){
   const canonical=String(username||'').trim(),key=canonical.toLowerCase();
@@ -1760,7 +1810,17 @@ async function verifyCurrentUserBanStatus(username){
   }catch(_){}
   // Check Firebase on the server, not from client flags or a single Railway replica's memory.
   // If Firebase cannot be reached, the caller fails closed for an authenticated user request.
-  const remote=await findRemoteUserByUsername(canonical);
+  // A page can fire several authenticated API requests at once. Coalesce the Firebase
+  // ban lookup for the same username so one page load does not trigger duplicate identity
+  // queries; the short cache/ban policy remains unchanged.
+  let remotePromise=USER_BAN_STATUS_INFLIGHT.get(key);
+  if(!remotePromise){
+    remotePromise=findRemoteUserByUsername(canonical);
+    USER_BAN_STATUS_INFLIGHT.set(key,remotePromise);
+  }
+  let remote;
+  try{remote=await remotePromise;}
+  finally{if(USER_BAN_STATUS_INFLIGHT.get(key)===remotePromise)USER_BAN_STATUS_INFLIGHT.delete(key);}
   if(remote?.user&&typeof remote.user==='object'){
     const banned=isSadaAdminBannedAccount(remote.user);
     if(banned)SADA_ADMIN_BANNED_USERNAMES.add(key);else SADA_ADMIN_BANNED_USERNAMES.delete(key);
@@ -2419,12 +2479,14 @@ function providerStore(){
     if(!source || typeof source!=='object') return;
     const prev=providers[id]||{};
     const merged={...prev,...source};
-    for(const field of ['id','name','url']){
+    for(const field of ['id','name','url','requestFormat']){
       if(!String(merged[field]??'').trim() && String(prev[field]??'').trim()) merged[field]=prev[field];
     }
-    const incomingKey=usableProviderKey(source.key);
-    const previousKey=usableProviderKey(prev.key);
+    const incomingKey=providerCredentialValue(source);
+    const previousKey=providerCredentialValue(prev);
     merged.key=incomingKey||previousKey||'';
+    delete merged.keyEncrypted; delete merged.encryptedKey; delete merged.apiKey;
+    merged.requestFormat=normalizeProviderRequestFormatSetting(merged.requestFormat);
     providers[id]={...merged,id:String(merged.id||id)};
   };
   if(legacy?.providers&&typeof legacy.providers==='object') for(const [id,v] of Object.entries(legacy.providers)) mergeOne(String(id),v);
@@ -2794,74 +2856,77 @@ function normalizeProviderApiUrl(raw){
   return u.toString().replace(/\/$/,'');
 }
 
+function redactProviderDiagnostic(value,secret=''){
+  let text=String(value??'');
+  const key=String(secret||'').trim();
+  if(key){
+    const variants=new Set([key]);
+    try{variants.add(encodeURIComponent(key));}catch(_){}
+    try{variants.add(Buffer.from(key,'utf8').toString('base64'));}catch(_){}
+    for(const variant of variants)if(variant)text=text.split(variant).join('[مفتاح محجوب]');
+  }
+  return text.replace(/((?:api[_-]?key|key|token|secret)\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^&\s,}]+)/ig,'$1[محجوب]').slice(0,240);
+}
+
 async function providerRequest(prov,params,timeoutMs=30000){
   if(!prov?.url||!prov?.key) throw new Error('بيانات المزود غير مكتملة');
   const rawUrl=normalizeProviderApiUrl(String(prov.url).trim());
+  const parsedProviderUrl=new URL(rawUrl);
+  if(parsedProviderUrl.protocol!=='https:')throw new Error('تم رفض إرسال مفتاح المزود عبر اتصال غير مشفّر. استخدم رابط API يبدأ بـ https://.');
   const base=rawUrl.replace(/\/+$/,'');
   const action=String(params?.action||'');
-  // Read operations may try both slash variants and limited retries.
-  // Order creation must be exactly-once from our side: never retry add automatically.
+  const format=providerRequestFormat(prov);
   const endpoints=[base,base+'/'].filter((v,i,a)=>a.indexOf(v)===i);
-  const payload=new URLSearchParams();
-  payload.set('key',String(prov.key));
-  Object.entries(params||{}).forEach(([k,v])=>{if(v!==undefined&&v!==null&&String(v)!=='')payload.set(k,String(v));});
+  const objectPayload={key:String(prov.key)};
+  Object.entries(params||{}).forEach(([k,v])=>{if(v!==undefined&&v!==null&&String(v)!=='')objectPayload[k]=Array.isArray(v)?v.join(','):String(v);});
+  const formPayload=new URLSearchParams();
+  for(const [k,v] of Object.entries(objectPayload))formPayload.set(k,String(v));
 
-  async function callForm(endpoint,attempts){
+  async function call(endpoint,attempts){
     let lastError=null;
-    for(let attempt=1;attempt<=attempts;attempt++) {
-      const controller=new AbortController(); const timer=setTimeout(()=>controller.abort(),timeoutMs);
+    for(let attempt=1;attempt<=attempts;attempt++){
+      const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);
       try{
-        const r=await fetchProviderWithSafeRedirects(endpoint,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json,text/plain,*/*','User-Agent':`SadaIraq/${APP_VERSION}`},body:payload.toString(),signal:controller.signal});
-        const text=await r.text(); let d={}; try{d=text?JSON.parse(text):{};}catch(_){d={raw:text};}
-        if(!r.ok){ const diagnostic=String(text||'').replace(/(api[_-]?key|key|token|secret)\s*[:=]\s*[^&,\s"'{}]+/ig,'$1=[redacted]').slice(0,180);const err=new Error(`مزود SMM أعاد HTTP ${r.status}${diagnostic?': '+diagnostic:''}`); err.httpStatus=Number(r.status)||0;err.providerDiagnostic=diagnostic;err.providerRejected=r.status>=400&&r.status<500&&![408,425,429].includes(r.status); err.retryable=[408,425,429].includes(r.status)||r.status>=500; throw err; }
-        if(providerReturnedError(d)){ const providerText=String(providerErrorText(d)||'المزود رفض العملية');const ambiguousServerFailure=/\bserver error\b|internal server|temporary failure|temporarily unavailable|gateway timeout|upstream timeout|unknown error/i.test(providerText);const err=new Error(providerText);err.providerRejected=!ambiguousServerFailure;err.retryable=ambiguousServerFailure;err.providerErrorCode=String(d.code||d.error_code||d.errorCode||d.status_code||'').slice(0,60);err.providerDiagnostic=providerText.slice(0,180);throw err; }
+        const headers={'Accept':'application/json,text/plain,*/*','User-Agent':`SadaIraq/${APP_VERSION}`};
+        let body;
+        if(format==='json'){headers['Content-Type']='application/json';body=JSON.stringify(objectPayload);}
+        else{headers['Content-Type']='application/x-www-form-urlencoded;charset=UTF-8';body=formPayload.toString();}
+        const r=await fetchProviderWithSafeRedirects(endpoint,{method:'POST',headers,body,signal:controller.signal});
+        const text=await r.text();let d={};try{d=text?JSON.parse(text):{};}catch(_){d={raw:text};}
+        if(!r.ok){
+          const diagnostic=redactProviderDiagnostic(text,prov.key);
+          const err=new Error(`مزود SMM أعاد HTTP ${r.status}${diagnostic?': '+diagnostic:''}`);
+          err.httpStatus=Number(r.status)||0;err.providerDiagnostic=diagnostic;
+          err.providerRejected=r.status>=400&&r.status<500&&![408,425,429].includes(r.status);
+          err.retryable=[408,425,429].includes(r.status)||r.status>=500;throw err;
+        }
+        if(providerReturnedError(d)){
+          const providerText=redactProviderDiagnostic(providerErrorText(d)||'المزود رفض العملية',prov.key);
+          const ambiguousServerFailure=/\bserver error\b|internal server|temporary failure|temporarily unavailable|gateway timeout|upstream timeout|unknown error/i.test(providerText);
+          const err=new Error(providerText);err.providerRejected=!ambiguousServerFailure;err.retryable=ambiguousServerFailure;
+          err.providerErrorCode=String(d.code||d.error_code||d.errorCode||d.status_code||'').slice(0,60);err.providerDiagnostic=providerText.slice(0,180);throw err;
+        }
         return d;
       }catch(e){
-        lastError=e; const retryable=e?.name==='AbortError'||e?.retryable;
-        if(retryable&&attempt<attempts){await new Promise(r=>setTimeout(r,300*attempt));continue;}
+        lastError=e;
+        const retryable=e?.name==='AbortError'||e?.retryable===true;
+        // Never retry an operation that can create/change upstream state: an ambiguous
+        // timeout may mean the provider accepted it already.
+        if(retryable&&attempt<attempts){await new Promise(r=>setTimeout(r,350*attempt));continue;}
         break;
       }finally{clearTimeout(timer);}
     }
     throw lastError||new Error('تعذر الاتصال بالمزود');
   }
 
-  if(['add','refill','cancel'].includes(action)){
-    // Mutating provider actions are one-shot. Never retry them across slash variants
-    // or transport attempts: timeouts can hide a successful upstream operation.
-    return callForm(endpoints[0],1);
-  }
+  if(['add','refill','cancel'].includes(action))return call(endpoints[0],1);
   if(action==='status'){
-    // Status checks should be fast and must not burn several full timeout windows.
-    // Try the slash-compatible endpoint only for an explicit route mismatch, not a timeout.
-    try{return await callForm(endpoints[0],1);}catch(e){
-      if(endpoints.length>1&&[404,405].includes(Number(e?.httpStatus||0)))return callForm(endpoints[1],1);
-      throw e;
-    }
+    try{return await call(endpoints[0],1);}catch(e){if(endpoints.length>1&&[404,405].includes(Number(e?.httpStatus||0)))return call(endpoints[1],1);throw e;}
   }
-
   let lastError=null;
   for(const endpoint of endpoints){
-    try{return await callForm(endpoint,3);}catch(e){lastError=e;}
+    try{return await call(endpoint,3);}catch(e){lastError=e;if(![404,405].includes(Number(e?.httpStatus||0)))break;}
   }
-
-  // Compatibility fallbacks for READ operations only. Never use them for order creation.
-  if(['balance','services'].includes(action)){
-    for(const endpoint of endpoints){
-      const variants=[
-        {method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json,text/plain,*/*','User-Agent':`SadaIraq/${APP_VERSION}`},body:JSON.stringify(Object.fromEntries(payload.entries()))}
-      ];
-      for(const v of variants){
-        const controller=new AbortController(); const timer=setTimeout(()=>controller.abort(),timeoutMs);
-        try{
-          const r=await fetchProviderWithSafeRedirects(v.url||endpoint,{method:v.method,headers:v.headers,body:v.body,signal:controller.signal});
-          const t=await r.text(); let d={}; try{d=t?JSON.parse(t):{};}catch(_){d={raw:t};}
-          if(!r.ok||providerReturnedError(d)) continue;
-          return d;
-        }catch(_){ } finally{clearTimeout(timer);}
-      }
-    }
-  }
-  if(lastError?.name==='AbortError') throw lastError;
   throw lastError||new Error('تعذر الاتصال بالمزود');
 }
 
@@ -2869,12 +2934,13 @@ async function providerRequest(prov,params,timeoutMs=30000){
 // The list endpoint intentionally returns hasKey rather than the secret itself.
 async function resolveProviderDiagnosticsInput(body={}){
   const providerId=String(body.providerId||body.provider||body.id||'').trim();
-  let prov={name:String(body.name||'مزود').trim(),url:String(body.url||'').trim(),key:usableProviderKey(body.key)};
+  const requestedFormat=normalizeProviderRequestFormatSetting(body.requestFormat);
+  let prov={name:String(body.name||'مزود').trim(),url:String(body.url||'').trim(),key:usableProviderKey(body.key),requestFormat:requestedFormat};
   if(providerId && !prov.key){
     await ensureProviderRuntime(providerId);
     const saved=getProviderById(providerId,{allowSingleFallback:false}).prov;
     if(saved?.url && saved?.key){
-      prov={...saved,name:String(body.name||saved.name||providerId).trim()};
+      prov={...saved,name:String(body.name||saved.name||providerId).trim(),requestFormat:body.requestFormat!==undefined?requestedFormat:normalizeProviderRequestFormatSetting(saved.requestFormat)};
     }
   }
   return prov;
@@ -2920,7 +2986,7 @@ function persistOrdersInCache(rows,source='server-sync',options={}){
   const safe=(Array.isArray(rows)?rows:[]).filter(row=>row&&typeof row==='object'&&!Array.isArray(row)&&getOrderOwner(row)&&getOrderIdentity(row));
   if(!safe.length)return {ok:true,users:0,orders:0,changed:false};
   let archive;
-  try{archive=ORDER_CACHE.upsertMany(safe,{source,syncedAt:nowISO()});}
+  try{archive=ORDER_CACHE.upsertMany(safe,{source,syncedAt:nowISO()});invalidateOrderSnapshotReadCache(safe);}
   catch(error){console.error('[ORDER_CACHE_WRITE_FAILED]',String(error?.message||error).slice(0,180));return {ok:false,error:String(error?.message||error).slice(0,180)};}
   // Ordinary reads/status polling write only the per-user archive. The shared legacy ledger
   // is touched only at explicit order creation or to update a row already present there.
@@ -2929,7 +2995,7 @@ function persistOrdersInCache(rows,source='server-sync',options={}){
 }
 function cachedOrdersForUser(username){
   const owner=String(username||'').trim();if(!owner)return {orders:[],updatedAt:'',syncedAt:''};
-  const snapshot=ORDER_CACHE.readUserSnapshot(owner),local=readJSON('orders.json',[]),byId=new Map();
+  const snapshot=readCachedOrderSnapshot(owner),local=localOrderRowsForUser(owner),byId=new Map(); // user-indexed local rows; never parse the global ledger here
   // Archive first, then overlay the host ledger because local status/refund mutations may be newer.
   for(const row of snapshot.orders||[]){const id=getOrderIdentity(row);if(id)byId.set(id,row);}
   for(const row of Array.isArray(local)?local:[]){if(!row||row.event||getOrderOwner(row).toLowerCase()!==owner.toLowerCase())continue;const id=getOrderIdentity(row);if(!id)continue;byId.set(id,{...(byId.get(id)||{}),...row});}
@@ -3297,8 +3363,8 @@ async function apiSmm(req,res,urlObj){
   let store=await ensureProviderRuntime(requestedId);
   let resolved=getProviderById(requestedId,{allowSingleFallback:!requestedId});
   let {pid:providerId,prov}=resolved;
-  const suppliedUrl=String(body.url||body.apiUrl||urlObj.searchParams.get('_url')||'').trim();
-  const suppliedKey=String(body.key||body.apiKey||urlObj.searchParams.get('_key')||'').trim();
+  const suppliedUrl=String(body.url||body.apiUrl||'').trim();
+  const suppliedKey=String(body.key||body.apiKey||'').trim();
   const temporaryProviderTest=/^__test__$/i.test(requestedId);
   if(requestedId && suppliedUrl && suppliedKey && (body.syncProvider===true || ((!prov?.url||!prov?.key) && !temporaryProviderTest))){
     try{
@@ -3306,7 +3372,7 @@ async function apiSmm(req,res,urlObj){
       if(!id) throw new Error('معرّف المزود غير صالح');
       const url=normalizeProviderApiUrl(suppliedUrl);
       const name=String(body.name||prov?.name||store.providers?.[id]?.name||id).trim();
-      const saved={...(store.providers?.[id]||{}),id,name,url,key:suppliedKey,source:'admin'};
+      const saved={...(store.providers?.[id]||{}),id,name,url,key:suppliedKey,requestFormat:normalizeProviderRequestFormatSetting(body.requestFormat||store.providers?.[id]?.requestFormat||'auto'),source:'admin'};
       const providers={...(store.providers||{}),[id]:saved};
       const deleted=[...(store.deletedProviderIds||[])].filter(x=>normalizeProviderId(x)!==normalizeProviderId(id));
       const activeIds=[...(store.activeProviders||[])];
@@ -3317,8 +3383,9 @@ async function apiSmm(req,res,urlObj){
       const k=firebaseSafeKey(id);
       const patch={};
       patch['smmDeletedProviders/'+k]=null;
-      patch['smmProviders/'+k]={id,name,url,hasKey:true,updatedAt:nowISO()};
-      patch['smmProviderSecrets/'+k]={id,name,url,key:suppliedKey,updatedAt:nowISO()};
+      if(!providerEncryptionAvailable())throw new Error('اضبط SADA_ENCRYPTION_KEY ثابتاً في Railway قبل حفظ مفتاح المزود.');
+      patch['smmProviders/'+k]={id,name,url,requestFormat:saved.requestFormat,hasKey:true,updatedAt:nowISO()};
+      patch['smmProviderSecrets/'+k]=providerSecretEnvelope(id,saved,{url,requestFormat:saved.requestFormat});
       patch.smmActive=primary;
       patch.smmActiveProviders=providerActiveMap(activeIds,providers);
       await firebasePatchJsonSilent('config',patch,15000);
@@ -3328,14 +3395,14 @@ async function apiSmm(req,res,urlObj){
         firebaseGetJson('config/smmActive',6500),
         firebaseGetJson('config/smmActiveProviders',6500)
       ]);
-      const savedKey=usableProviderKey(savedSecret?.key), wantedKey=String(suppliedKey);
+      const savedKey=providerCredentialValue(savedSecret), wantedKey=String(suppliedKey);
       const keyMatches=savedKey.length===wantedKey.length&&savedKey.length>0&&crypto.timingSafeEqual(Buffer.from(savedKey,'utf8'),Buffer.from(wantedKey,'utf8'));
       const activeListMatches=normalizeProviderActiveIds(activeProvidersCheck,providers).slice().sort().join('|')===activeIds.slice().sort().join('|');
       if(String(savedMeta?.id||'')!==id||String(savedSecret?.id||'')!==id||!keyMatches||String(savedSecret?.url||'')!==url||String(activeCheck||'')!==primary||!activeListMatches)throw new Error('لم يتأكد حفظ بيانات المزود وقائمة المزودين النشطين في Firebase.');
       const legacy=readJSON('providers.json',{activeProvider:'',providers:{},deletedProviderIds:[]});
       const legacyDeleted=(Array.isArray(legacy.deletedProviderIds)?legacy.deletedProviderIds:[]).filter(x=>normalizeProviderId(x)!==normalizeProviderId(id));
-      writeJSON('providers.json',{...legacy,deletedProviderIds:legacyDeleted});
-      writeJSON('providers.runtime.json',{activeProvider:primary,activeProviders:activeIds,providers,deletedProviderIds:deleted,updatedAt:nowISO()});
+      writeProviderLegacyState({...legacy,deletedProviderIds:legacyDeleted});
+      writeProviderRuntimeState({activeProvider:primary,activeProviders:activeIds,providers,deletedProviderIds:deleted,updatedAt:nowISO()});
       store=providerStore(); resolved=getProviderById(id,{allowSingleFallback:false});
       providerId=resolved.pid||id; prov=resolved.prov||saved;
     }catch(e){return json(res,422,{error:'تعذر تثبيت بيانات المزود: '+String(e.message||e)});}
@@ -3433,6 +3500,18 @@ function persistentEncryptionSecret(){
     catch(e){if(e&&e.code==='EEXIST'){const existing=String(fs.readFileSync(file,'utf8')||'').trim();if(existing.length>=32)return existing;}throw e;}
   }catch(e){console.warn('Persistent encryption key unavailable:',String(e.message||e).slice(0,100));return '';}
 }
+function firebaseDerivedEncryptionSecret(){
+  // Purpose-separated legacy key. Keep this derivation available for decryption after
+  // an operator introduces SADA_ENCRYPTION_KEY; otherwise old encrypted provider tokens
+  // could become unreadable during a planned key migration.
+  try{
+    const status=firebaseServiceAccountStatus();
+    if(status?.ok&&status.value?.private_key&&status.value?.project_id){
+      return crypto.createHash('sha512').update('SadaIraq|telegram-token-encryption|v1|'+status.value.project_id+'|'+status.value.private_key).digest('hex');
+    }
+  }catch(_){}
+  return '';
+}
 function preferredEncryptionSecret(){
   const dedicated=String(process.env.SADA_ENCRYPTION_KEY||'').trim();
   if(dedicated.length>=32)return dedicated;
@@ -3440,21 +3519,29 @@ function preferredEncryptionSecret(){
   if(sessionSecret.length>=32 && sessionSecret!=='sadairaq-session-secret-change-me')return sessionSecret;
   // Do not derive encryption keys from the Admin login password: changing an account
   // password must never make stored integration credentials unreadable.
-  // Derive a purpose-separated key from the private server-side Firebase credential when
-  // present, otherwise use a persistent key stored on the Railway Volume.
-  try{
-    const status=firebaseServiceAccountStatus();
-    if(status?.ok&&status.value?.private_key&&status.value?.project_id){
-      return crypto.createHash('sha512').update('SadaIraq|telegram-token-encryption|v1|'+status.value.project_id+'|'+status.value.private_key).digest('hex');
-    }
-  }catch(_){}
-  return persistentEncryptionSecret();
+  return firebaseDerivedEncryptionSecret()||persistentEncryptionSecret();
 }
 function telegramEncryptionReady(){return String(preferredEncryptionSecret()||'').length>=32;}
 function apiCipherKey(secret){
   const chosen=arguments.length?String(secret||''):String(preferredEncryptionSecret()||'');
   if(chosen.length<32)throw new Error('تعذر التشفير دون مفتاح ثابت بطول 32 حرفاً على الأقل. اضبط SADA_ENCRYPTION_KEY أو SESSION_SECRET أو استخدم Railway Volume دائماً.');
   return crypto.createHash('sha256').update(chosen).digest();
+}
+function encryptionSecretCandidates(){
+  const values=[],add=value=>{const secret=String(value||'').trim();if(secret.length>=32&&!values.includes(secret))values.push(secret);};
+  // The active key is always first. Previous keys are decrypt-only and can be
+  // supplied during an intentional rotation; new writes never use them.
+  add(preferredEncryptionSecret());
+  const previous=String(process.env.SADA_ENCRYPTION_KEY_PREVIOUS||process.env.SADA_ENCRYPTION_KEY_OLD||'');
+  previous.split(/[;,\n]+/).forEach(add);
+  for(const secret of [process.env.SESSION_SECRET,process.env.ADMIN_PASSWORD,LEGACY_PROVIDER_ENCRYPTION_SECRET,firebaseDerivedEncryptionSecret(),persistentEncryptionSecret()])add(secret);
+  return values;
+}
+function secretEnvelopeUsesActiveKey(blob){
+  const preferred=String(preferredEncryptionSecret()||'').trim();
+  if(preferred.length<32)return false;
+  const b=Buffer.from(String(blob||''),'base64url');if(b.length<28)return false;
+  try{const d=crypto.createDecipheriv('aes-256-gcm',apiCipherKey(preferred),b.subarray(0,12));d.setAuthTag(b.subarray(12,28));d.update(b.subarray(28));d.final();return true;}catch(_){return false;}
 }
 function encryptSecret(plain){
   const stable=String(preferredEncryptionSecret()||'').trim();
@@ -3467,16 +3554,59 @@ function encryptSecret(plain){
 function decryptSecret(blob){
   const b=Buffer.from(String(blob||''),'base64url'); if(b.length<28)return '';
   const iv=b.subarray(0,12),tag=b.subarray(12,28),enc=b.subarray(28);
-  const candidates=[];
-  const preferred=String(preferredEncryptionSecret()||'').trim();
-  if(preferred.length>=32)candidates.push(apiCipherKey(preferred));
-  // Backward-compatible decrypt-only candidates. New secrets are never encrypted with
-  // the legacy static fallback or the Admin password.
-  for(const secret of [process.env.SESSION_SECRET,process.env.ADMIN_PASSWORD,LEGACY_PROVIDER_ENCRYPTION_SECRET,persistentEncryptionSecret()].filter(v=>String(v||'').length>=32)){
-    const key=apiCipherKey(String(secret));if(!candidates.some(existing=>existing.equals(key)))candidates.push(key);
+  for(const secret of encryptionSecretCandidates()){
+    const key=apiCipherKey(secret);
+    try{const d=crypto.createDecipheriv('aes-256-gcm',key,iv);d.setAuthTag(tag);return Buffer.concat([d.update(enc),d.final()]).toString('utf8')}catch(_){}
   }
-  for(const key of candidates){try{const d=crypto.createDecipheriv('aes-256-gcm',key,iv);d.setAuthTag(tag);return Buffer.concat([d.update(enc),d.final()]).toString('utf8')}catch(_){}}
   return '';
+}
+
+function normalizeProviderRequestFormatSetting(value){
+  const v=String(value||'auto').trim().toLowerCase();
+  if(['json','application/json'].includes(v))return 'json';
+  if(['form','form-urlencoded','urlencoded','application/x-www-form-urlencoded'].includes(v))return 'form';
+  return 'auto';
+}
+function providerCredentialValue(record){
+  if(!record||typeof record!=='object')return '';
+  const plain=usableProviderKey(record.key)||usableProviderKey(record.apiKey);
+  if(plain)return plain;
+  const encrypted=String(record.keyEncrypted||record.encryptedKey||'').trim();
+  if(!encrypted)return '';
+  try{return usableProviderKey(decryptSecret(encrypted))}catch(_){return ''}
+}
+function providerEncryptionAvailable(){try{return String(preferredEncryptionSecret()||'').trim().length>=32}catch(_){return false}}
+function providerSecretEnvelope(id,record,extra={}){
+  const key=providerCredentialValue(record);
+  if(!key)throw new Error('مفتاح API للمزود غير موجود أو تعذر فك تشفيره.');
+  if(!providerEncryptionAvailable())throw new Error('لا يمكن حفظ مفتاح المزود بأمان قبل ضبط SADA_ENCRYPTION_KEY أو SESSION_SECRET ثابت أو Railway Volume دائم.');
+  return {id:String(id||record.id||''),name:String(record.name||id||''),url:String(record.url||''),requestFormat:normalizeProviderRequestFormatSetting(record.requestFormat),keyEncrypted:encryptSecret(key),secretVersion:1,updatedAt:nowISO(),...extra};
+}
+function providerDiskRecord(record){
+  const clean={...(record||{})};
+  const key=providerCredentialValue(record);
+  const previousEncrypted=String(record?.keyEncrypted||record?.encryptedKey||'').trim();
+  delete clean.key; delete clean.apiKey; delete clean.encryptedKey;
+  if(key){
+    if(!providerEncryptionAvailable())throw new Error('رفض حفظ مفتاح مزود بصيغة نصية: اضبط مفتاح تشفير ثابتاً أولاً.');
+    clean.keyEncrypted=encryptSecret(key);clean.secretVersion=1;clean.hasKey=true;
+  }else if(previousEncrypted){clean.keyEncrypted=previousEncrypted;clean.secretVersion=Number(record?.secretVersion||1);}
+  else{delete clean.keyEncrypted;clean.hasKey=false;}
+  return clean;
+}
+function providerStorageSnapshot(state){
+  const source=state&&typeof state==='object'?state:{};
+  const providers={};
+  for(const [id,record] of Object.entries(source.providers||{}))providers[id]=providerDiskRecord(record);
+  return {...source,providers,storedSecretFormat:'aes-256-gcm-v1'};
+}
+function writeProviderRuntimeState(state){writeJSON('providers.runtime.json',providerStorageSnapshot(state));}
+function writeProviderLegacyState(state){writeJSON('providers.json',providerStorageSnapshot(state));}
+function providerRequestFormat(prov){
+  const selected=normalizeProviderRequestFormatSetting(prov?.requestFormat);
+  if(selected!=='auto')return selected;
+  try{const host=new URL(normalizeProviderApiUrl(prov?.url||'')).hostname.toLowerCase();if(host==='my.smmworld.org'||host==='smm1iraq.com'||host==='smm-1.com')return 'json';}catch(_){}
+  return 'form';
 }
 function newApiKey(){ return 'sr_'+crypto.randomBytes(32).toString('base64url'); }
 const API_USER_LOCKS=new Map();
@@ -5912,9 +6042,13 @@ function customAdminFreeServiceMatch(providerId,siteOrCatalogId){
   return null;
 }
 async function authoritativeWebsiteService(providerId, serviceId, firebaseServiceKey){
-  const pid=String(providerId||'').trim(),sid=String(serviceId||'').trim(),fkey=String(firebaseServiceKey||'').trim();
-  // Resolve the supplier mapping from the private server catalog using the site's own stable ID.
-  // Public clients are not required to know or submit provider identifiers.
+  const pid=String(providerId||'').trim(),submittedId=String(serviceId||'').trim(),fkey=String(firebaseServiceKey||'').trim();
+  const sid=(fkey&&submittedId===fkey)?'':submittedId;
+  // The public UI sends only Sada Iraq's stable site ID. Some release clients also
+  // repeat that same value in serviceId for compatibility. Never compare that site
+  // alias with the supplier's private service ID; resolve the supplier mapping from
+  // the server-owned catalog using the explicit site key. A genuinely different
+  // serviceId remains a supplier-ID constraint for older/explicit clients.
   const matchesSite=(key,row)=>!!fkey&&(String(key)===fkey||String(row?.fbKey||'')===fkey||String(row?.siteServiceId||row?.internalServiceId||row?.sadaServiceId||row?.catalogId||'')===fkey||serviceRowMatchesSiteId(row,fkey));
   const freeRows=readAdminFreeServices();
   const freeEntry=Object.entries(freeRows).find(([key,row])=>row&&matchesSite(key,row)&&(!pid||String(row.providerId||'').trim()===pid));
@@ -5991,12 +6125,20 @@ async function resolveApiWallet(auth){
   return {path:String(remote.firebasePath),user:remote.user};
 }
 function upsertLocalApiOrder(order){
-  const rows=readJSON('orders.json',[]);const list=Array.isArray(rows)?rows:[];const idx=list.findIndex(x=>x&&!x.event&&String(x.id||'')===String(order.id||''));
-  if(idx>=0)list[idx]={...list[idx],...order};else list.push(order);writeJSON('orders.json',list.slice(-20000));return order;
+  const rows=readJSON('orders.json',[]);const list=Array.isArray(rows)?rows:[];const idx=list.findIndex(x=>x&&!x.event&&String(x.id||'')===String(order.id||'')&&getOrderOwner(x).toLowerCase()===getOrderOwner(order).toLowerCase());
+  if(idx>=0)list[idx]={...list[idx],...order};else list.push(order);
+  const saved=idx>=0?list[idx]:order;writeJSON('orders.json',list.slice(-20000));
+  persistOrdersInCache([saved],'local-api-order-created');
+  return order;
 }
 async function loadApiOwnedOrders(username){
   let remote;
-  try{remote=await firebaseGetJson('orders',12000);}catch(e){throw Object.assign(new Error('تعذر قراءة الطلبات من Firebase؛ لم نعرض بيانات محلية على أنها كاملة.'),{code:'orders_database_unavailable'});}
+  try{
+    // Use the indexed per-user query. Reading /orders at the root for every API user
+    // scales with the entire site's history and needlessly transfers other users' rows.
+    const result=await firebaseGetUserOrders(username,12000);
+    remote=result&&result.data&&typeof result.data==='object'?result.data:{};
+  }catch(e){throw Object.assign(new Error('تعذر قراءة طلبات هذا المستخدم من Firebase؛ لم نعرض بيانات محلية على أنها كاملة.'),{code:'orders_database_unavailable'});}
   const map=new Map();
   const entries=Array.isArray(remote)?remote.map((v,i)=>[String(i),v]):(remote&&typeof remote==='object'?Object.entries(remote):[]);
   for(const [key,o] of entries){if(!o||typeof o!=='object'||o.event||String(o.user||o.username||'')!==String(username))continue;const id=String(o.id||o.siteOrderId||o.orderId||'');if(!id)continue;map.set(id,{...o,id,_firebaseKey:String(o._firebaseKey||key)});}
@@ -10013,7 +10155,7 @@ async function routeAPI(req,res,urlObj){
     if(!catalog||typeof catalog!=='object'||Array.isArray(catalog))return json(res,422,{ok:false,error:'ملف JSON لا يحتوي بنية قاعدة بيانات صالحة.'});
     const paths=[
       ['services','services'],['providerServices','providerServices'],['categoryMeta','categoryMeta'],['apiServices','apiServices'],
-      ['config/smmProviders','config/smmProviders'],['config/smmProviderSecrets','config/smmProviderSecrets'],['config/smmDeletedProviders','config/smmDeletedProviders'],['config/smmActive','config/smmActive'],['config/paymentMethods','config/paymentMethods']
+      ['config/smmProviders','config/smmProviders'],['config/smmDeletedProviders','config/smmDeletedProviders'],['config/smmActive','config/smmActive'],['config/paymentMethods','config/paymentMethods']
     ];
     const report=[];
     try{
@@ -10024,6 +10166,27 @@ async function routeAPI(req,res,urlObj){
         if(added>0){const verify=await firebaseGetJson(targetPath,20000);if(!catalogContains(verify,tx.value))throw new Error('تعذر تأكيد استيراد العقدة '+targetPath);}
         report.push({path:targetPath,added});
       }
+      // Provider secret nodes are never bulk-imported as supplied. Each key is decoded
+      // locally, re-encrypted with this deployment's stable key, and read-back verified.
+      const sourceSecrets=getObjectPath(catalog,'config/smmProviderSecrets');
+      if(sourceSecrets&&typeof sourceSecrets==='object'){
+        if(!providerEncryptionAvailable())throw new Error('اضبط SADA_ENCRYPTION_KEY ثابتاً قبل استيراد أسرار المزودين.');
+        for(const [sourceId,sourceSecret] of Object.entries(sourceSecrets)){
+          if(!sourceSecret||typeof sourceSecret!=='object')continue;
+          const id=String(sourceSecret.id||sourceId).trim(),key=providerCredentialValue(sourceSecret);
+          if(!id||!key)throw new Error('تعذر قراءة مفتاح مزود أثناء الاستيراد: '+String(id||sourceId));
+          const k=firebaseSafeKey(id),existing=await firebaseGetJson('config/smmProviderSecrets/'+k,8000);
+          const existingKey=providerCredentialValue(existing);
+          if(!existing?.keyEncrypted||existingKey!==key||!secretEnvelopeUsesActiveKey(existing.keyEncrypted)){
+            const meta=getObjectPath(catalog,'config/smmProviders/'+sourceId)||{};
+            const envelope=providerSecretEnvelope(id,{...meta,...sourceSecret,key},{url:String(sourceSecret.url||meta.url||''),requestFormat:normalizeProviderRequestFormatSetting(sourceSecret.requestFormat||meta.requestFormat)});
+            await firebaseWriteJson('config/smmProviderSecrets/'+k,envelope,10000);
+            const check=await firebaseGetJson('config/smmProviderSecrets/'+k,10000),checkKey=providerCredentialValue(check);
+            if(!check?.keyEncrypted||checkKey.length!==key.length||!crypto.timingSafeEqual(Buffer.from(checkKey,'utf8'),Buffer.from(key,'utf8')))throw new Error('تعذر تأكيد استيراد مفتاح المزود المشفر '+id);
+            report.push({path:'config/smmProviderSecrets/'+k,added:1});
+          }
+        }
+      }
       // Upgrade the pre-split `config/smm` provider format without copying that secret node as-is.
       const legacySmm=getObjectPath(catalog,'config/smm');
       if(legacySmm&&typeof legacySmm==='object'&&usableProviderKey(legacySmm.key)&&String(legacySmm.url||'').trim()){
@@ -10031,8 +10194,18 @@ async function routeAPI(req,res,urlObj){
         const k=firebaseSafeKey(legacyId),metaPath='config/smmProviders/'+k,secretPath='config/smmProviderSecrets/'+k;
         let meta=await firebaseGetJson(metaPath,8000),secret=await firebaseGetJson(secretPath,8000),added=0;
         if(!meta){const m={id:legacyId,name:String(legacySmm.name||legacyId),url:String(legacySmm.url),hasKey:true,updatedAt:nowISO()};await firebaseWriteJson(metaPath,m,8000);meta=await firebaseGetJson(metaPath,8000);if(!meta||meta.id!==legacyId)throw new Error('تعذر التحقق من ترحيل مزود config/smm');added++;}
-        if(!secret||!usableProviderKey(secret.key)){const sec={id:legacyId,name:String(legacySmm.name||legacyId),url:String(legacySmm.url),key:String(legacySmm.key)};await firebaseWriteJson(secretPath,sec,8000);secret=await firebaseGetJson(secretPath,8000);if(!secret||!usableProviderKey(secret.key))throw new Error('تعذر التحقق من ترحيل مفتاح config/smm');added++;}
+        if(!providerEncryptionAvailable())throw new Error('لا يمكن استيراد مفاتيح المزودين بأمان قبل ضبط SADA_ENCRYPTION_KEY ثابتاً.');
+        const legacyKey=providerCredentialValue(legacySmm);
+        if(!legacyKey)throw new Error('مفتاح config/smm غير صالح أو لا يمكن فك تشفيره.');
+        const existingKey=providerCredentialValue(secret);
+        if(!secret?.keyEncrypted || existingKey!==legacyKey || !secretEnvelopeUsesActiveKey(secret.keyEncrypted)){
+          const envelope=providerSecretEnvelope(legacyId,{...legacySmm,key:legacyKey},{url:String(legacySmm.url),requestFormat:normalizeProviderRequestFormatSetting(legacySmm.requestFormat)});
+          await firebaseWriteJson(secretPath,envelope,8000);secret=await firebaseGetJson(secretPath,8000);
+          const checkKey=providerCredentialValue(secret);
+          if(!secret?.keyEncrypted||checkKey.length!==legacyKey.length||!crypto.timingSafeEqual(Buffer.from(checkKey,'utf8'),Buffer.from(legacyKey,'utf8')))throw new Error('تعذر التحقق من ترحيل مفتاح config/smm المشفر');added++;
+        }
         const active=await firebaseGetJson('config/smmActive',5000);if(!active)await firebaseWriteJson('config/smmActive',legacyId,5000);
+        if(legacySmm.key){await firebaseDeleteJson('config/smm',8000);const removed=await firebaseGetJson('config/smm',5000);if(removed!==null)throw new Error('تعذر حذف config/smm القديم بعد حفظ المفتاح المشفر.');}
         report.push({path:'config/smm→'+metaPath+' + '+secretPath,added});
       }
       await Promise.allSettled([hydrateProviderRuntimeFromFirebase(),hydrateApiServicesFromFirebase()]);
@@ -10314,7 +10487,7 @@ async function routeAPI(req,res,urlObj){
     try{
       const bd=await providerRequest(prov,{action:'balance'}); const balance=normalizeProviderBalance(bd);
       if(balance===null) throw new Error('API لم يرجع رصيداً رقمياً');
-      out.connection={ok:true}; out.balance={ok:true,balance,currency:normalizeProviderCurrency(bd),raw:bd};
+      out.connection={ok:true}; out.balance={ok:true,balance,currency:normalizeProviderCurrency(bd)};
     }catch(e){ out.balance={ok:false,error:e.name==='AbortError'?'انتهت مهلة جلب الرصيد':e.message}; }
     try{
       const sd=await providerRequest(prov,{action:'services'}); const list=normalizeProviderServices(sd);
@@ -10926,7 +11099,7 @@ async function routeAPI(req,res,urlObj){
     await ensureProviderRuntime(id);
     const {pid,prov}=getProviderById(id,{allowSingleFallback:!id});
     if(!prov?.key) return json(res,404,{ok:false,error:'المزود غير موجود أو مفتاحه غير محفوظ'});
-    return json(res,200,{ok:true,providerId:pid,key:String(prov.key)});
+    return json(res,200,{ok:true,providerId:pid,hasKey:true,requestFormat:normalizeProviderRequestFormatSetting(prov.requestFormat)});
   }
   if(p.startsWith('/api/providers/') && req.method==='DELETE'){
     if(!isAdmin(req)) return json(res,403,{ok:false,error:'غير مصرح'});
@@ -10966,7 +11139,7 @@ async function routeAPI(req,res,urlObj){
       if(metaCheck!==null||secretCheck!==null||deletedCheck!==true||String(activeCheck||'')!==String(active||'')||activeListCheck.slice().sort().join('|')!==activeProviders.slice().sort().join('|')){
         throw new Error('لم يتأكد حذف سجل المزود ومفتاحه وتحديث المزود النشط في Firebase.');
       }
-      writeJSON('providers.runtime.json',{activeProvider:active,activeProviders,providers:out,deletedProviderIds:[...deletedIds],updatedAt:nowISO()});
+      writeProviderRuntimeState({activeProvider:active,activeProviders,providers:out,deletedProviderIds:[...deletedIds],updatedAt:nowISO()});
       return json(res,200,{ok:true,deleted:pid,alreadyDeleted:!existed,activeProvider:active,activeProviders,count:Object.keys(out).length,firebaseSynced:true,persistent:true});
     }catch(e){
       console.warn('provider delete Firebase sync failed:',String(e?.message||e).slice(0,180));
@@ -10982,7 +11155,7 @@ async function routeAPI(req,res,urlObj){
       await hydrateProviderRuntimeFromFirebase().catch(()=>{});
       store=providerStore();
       const safe={};
-      for(const [id,v] of Object.entries(store.providers||{})) if(v?.url) safe[id]={id,name:v.name||id,url:v.url||'',hasKey:!!v.key,active:(store.activeProviders||[]).includes(id)};
+      for(const [id,v] of Object.entries(store.providers||{})) if(v?.url) safe[id]={id,name:v.name||id,url:v.url||'',hasKey:!!v.key,requestFormat:normalizeProviderRequestFormatSetting(v.requestFormat),active:(store.activeProviders||[]).includes(id)};
       return json(res,200,{activeProvider:store.activeProvider||'',activeProviders:store.activeProviders||[],providers:safe,storageMode:DATA_IS_EXTERNAL?'external-directory':'release-local'});
     }
     const b=await bodyJSON(req); const list=Array.isArray(b.providers)?b.providers:[];
@@ -11012,14 +11185,15 @@ async function routeAPI(req,res,urlObj){
           if(matches.length===1){oldId=matches[0][0];prev=matches[0][1]||{};}
         }
       }
-      let key=usableProviderKey(item.key)||usableProviderKey(item.apiKey)||usableProviderKey(prev?.key)||usableProviderKey(store.envProvider?.id===id?store.envProvider.key:'');
+      let key=providerCredentialValue(item)||providerCredentialValue(prev)||usableProviderKey(store.envProvider?.id===id?store.envProvider.key:'');
       try{apiUrl=normalizeProviderApiUrl(apiUrl)}catch(_){ }
       const blockedDeleted=[...(store.deletedProviderIds||[])].some(x=>normalizeProviderId(x)===id);
       // A tombstoned provider may return only after an explicit Add/Save operation.
       const explicitRestore=b.restoreDeleted===true;
       if(blockedDeleted&&!explicitRestore) continue;
+      const requestFormat=normalizeProviderRequestFormatSetting(item.requestFormat||prev?.requestFormat||'auto');
       if(name && /^https?:\/\//i.test(apiUrl) && key){
-        incoming[id]={...(prev||{}),...item,id,name,url:apiUrl,key,source:'admin'};
+        incoming[id]={...(prev||{}),...item,id,name,url:apiUrl,key,requestFormat,source:'admin'};
       }
     }
     const confirmedReplace=b.mode==='replace'&&b.confirmReplace===true;
@@ -11030,7 +11204,7 @@ async function routeAPI(req,res,urlObj){
       const storedId=providerIdInStore({providers:out},rawId)||providerIdInStore({providers:out},nid);const prov=storedId?out[storedId]:out[nid];
       // If a provider is present in the admin form but neither its saved copy nor the request carries a usable key/URL,
       // don't silently return success: the next release would correctly have nothing to restore.
-      return !(String(prov?.url||item.url||item.apiUrl||'').trim() && (usableProviderKey(prov?.key)||usableProviderKey(item.key)||usableProviderKey(item.apiKey)));
+      return !(String(prov?.url||item.url||item.apiUrl||'').trim() && (providerCredentialValue(prov)||providerCredentialValue(item)));
     });
     if(unsavedRequested.length){return json(res,409,{ok:false,error:'تعذر تثبيت بيانات بعض المزودين لأن مفتاح API أو الرابط غير محفوظ. أعد فتح المزود، أدخل المفتاح الصحيح، واحفظه حتى يتأكد التخزين الدائم.',unsaved:unsavedRequested.map(x=>String(x.name||x.id||x.providerId||'مزود'))});}
     const deletedIds=new Set(store.deletedProviderIds||[]);
@@ -11052,8 +11226,9 @@ async function routeAPI(req,res,urlObj){
     for(const [id,v] of Object.entries(incoming)){
       const k=firebaseSafeKey(id);
       firebasePatch['smmDeletedProviders/'+k]=null;
-      firebasePatch['smmProviders/'+k]={id,name:v.name,url:v.url,hasKey:true,updatedAt:savedNow};
-      firebasePatch['smmProviderSecrets/'+k]={id,key:v.key,name:v.name,url:v.url,updatedAt:savedNow};
+      if(!providerEncryptionAvailable())return json(res,503,{ok:false,persistent:false,firebaseSynced:false,error:'لم يُحفظ مفتاح المزود: اضبط SADA_ENCRYPTION_KEY ثابتاً في Railway أولاً؛ يجب أن يكون مفتاحاً عشوائياً قوياً بطول 32 حرفاً على الأقل ولا تغيّره بعد الحفظ.'});
+      firebasePatch['smmProviders/'+k]={id,name:v.name,url:v.url,requestFormat:v.requestFormat,hasKey:true,updatedAt:savedNow};
+      firebasePatch['smmProviderSecrets/'+k]=providerSecretEnvelope(id,v,{url:v.url,requestFormat:v.requestFormat});
     }
     const replacedIds=[];
     if(confirmedReplace){
@@ -11080,7 +11255,7 @@ async function routeAPI(req,res,urlObj){
             firebaseGetJson('config/smmProviderSecrets/'+group.k,8000),
             firebaseGetJson('config/smmDeletedProviders/'+group.k,8000)
           ]);
-          const wanted=incoming[group.id],savedKey=usableProviderKey(savedSecret?.key),wantedKey=String(wanted?.key||'');
+          const wanted=incoming[group.id],savedKey=providerCredentialValue(savedSecret),wantedKey=String(wanted?.key||'');
           const keyMatches=savedKey.length===wantedKey.length&&savedKey.length>0&&crypto.timingSafeEqual(Buffer.from(savedKey,'utf8'),Buffer.from(wantedKey,'utf8'));
           if(String(savedMeta?.id||'')!==String(group.id)||String(savedSecret?.id||'')!==String(group.id)||!keyMatches||String(savedMeta?.url||'')!==String(wanted?.url||'')||String(savedSecret?.url||'')!==String(wanted?.url||'')||deletedMark===true)throw new Error('لم يتأكد حفظ بيانات المزود '+String(wanted?.name||group.id)+' ومفتاحه في Firebase.');
         }else{
@@ -11100,7 +11275,7 @@ async function routeAPI(req,res,urlObj){
       return json(res,503,{ok:false,count:Object.keys(store.providers||{}).length,activeProvider:store.activeProvider||'',activeProviders:store.activeProviders||[],firebaseSynced:false,persistent:false,needsClientPersistence:true,error:'لم يؤكد Firebase حفظ التغييرات؛ لم نعتمد نسخة محلية جديدة ولم نعلن نجاح العملية. أعد المحاولة بعد فحص اتصال قاعدة البيانات.',received:list.length,saved:Object.keys(incoming).length});
     }
     // Only update the local mirror after the durable remote write and read-back checks succeed.
-    writeJSON('providers.runtime.json',{activeProvider:active,activeProviders,providers:out,deletedProviderIds:[...deletedIds],updatedAt:nowISO()});
+    writeProviderRuntimeState({activeProvider:active,activeProviders,providers:out,deletedProviderIds:[...deletedIds],updatedAt:nowISO()});
     return json(res,200,{ok:true,count:Object.keys(out).length,activeProvider:active,activeProviders,firebaseSynced:true,persistent:true,storageMode:'firebase',needsClientPersistence:false,warning:'',received:list.length,saved:Object.keys(incoming).length,removed:replacedIds.length});
   }
   if(p==='/api/smm') return apiSmm(req,res,urlObj);
@@ -11214,10 +11389,11 @@ async function hydrateProviderRuntimeFromFirebase(){
     firebaseGetJson('config/smmProviderSecrets',7000),
     firebaseGetJson('config/smmDeletedProviders',7000),
     firebaseGetJson('config/smmActive',7000),
-    firebaseGetJson('config/smmActiveProviders',7000)
+    firebaseGetJson('config/smmActiveProviders',7000),
+    firebaseGetJson('config/smm',7000)
   ]);
   const take=i=>settled[i]?.status==='fulfilled'?settled[i].value:null;
-  const remote=take(0), secrets=take(1), deleted=take(2), remoteActive=take(3), remoteActiveProviders=take(4);
+  const remote=take(0), secrets=take(1), deleted=take(2), remoteActive=take(3), remoteActiveProviders=take(4), legacySmm=take(5);
   const remoteActiveListPresent=settled[4]?.status==='fulfilled'&&remoteActiveProviders!==null&&remoteActiveProviders!==undefined;
   const old=readJSON('providers.runtime.json',{activeProvider:'',providers:{},deletedProviderIds:[]});
   const legacy=readJSON('providers.json',{activeProvider:'',providers:{},deletedProviderIds:[]});
@@ -11244,11 +11420,20 @@ async function hydrateProviderRuntimeFromFirebase(){
     // A provider already persisted on the Railway volume is newer than any stale remote snapshot.
     // Firebase is the recovery source only when this runtime has no usable credential yet.
     const urlRaw=String(prev.url||secret.url||meta.url||'').trim();
-    const key=usableProviderKey(prev.key)||usableProviderKey(secret.key)||usableProviderKey(meta.key);
+    const key=providerCredentialValue(prev)||providerCredentialValue(secret)||providerCredentialValue(meta);
     if(!urlRaw||!key)continue;
     let url=urlRaw; try{url=normalizeProviderApiUrl(urlRaw)}catch(_){}
-    providers[id]={...prev,...meta,...secret,id,name:String(meta.name||secret.name||prev.name||id),url,key};
+    const {key:discardPlain,keyEncrypted:discardCipher,encryptedKey:discardCipher2,apiKey:discardApi,...secretMeta}=secret;
+    providers[id]={...prev,...meta,...secretMeta,id,name:String(meta.name||secret.name||prev.name||id),url,key,requestFormat:normalizeProviderRequestFormatSetting(meta.requestFormat||secret.requestFormat||prev.requestFormat)};
     if(prevKey && prevKey!==id) delete providers[prevKey];
+  }
+  if(legacySmm&&typeof legacySmm==='object'&&String(legacySmm.url||'').trim()){
+    const legacyId=normalizeProviderId(legacySmm.id||legacySmm.providerId||'legacy-provider')||'legacy-provider';
+    const legacyKey=providerCredentialValue(legacySmm);
+    if(legacyKey&&! [...deletedSet].some(x=>normalizeProviderId(x)===normalizeProviderId(legacyId))){
+      const prior=providers[legacyId]||{};
+      providers[legacyId]={...prior,id:legacyId,name:String(legacySmm.name||prior.name||legacyId),url:String(legacySmm.url||prior.url||''),key:legacyKey,requestFormat:normalizeProviderRequestFormatSetting(legacySmm.requestFormat||prior.requestFormat)};
+    }
   }
   for(const id of deletedSet){ for(const existing of Object.keys(providers)){if(String(existing)===String(id)||normalizeProviderId(existing)===normalizeProviderId(id))delete providers[existing];} }
   const env=envProvider(); if(env&&!deletedSet.has(String(env.id)))providers[env.id]={...(providers[env.id]||{}),...env};
@@ -11261,7 +11446,8 @@ async function hydrateProviderRuntimeFromFirebase(){
   if(!remoteActiveListPresent&&!Array.isArray(old?.activeProviders)&&!Array.isArray(legacy?.activeProviders)&&!activeProviders.length){const first=Object.keys(providers).find(id=>providers[id]?.url&&providers[id]?.key);if(first)activeProviders=[first];}
   const oldPrimary=providerIdInStore({providers},old?.activeProvider||legacy?.activeProvider||'');
   const active=activeProviders.includes(activeFromRemote)?activeFromRemote:(activeProviders.includes(oldPrimary)?oldPrimary:(activeProviders[0]||''));
-  writeJSON('providers.runtime.json',{activeProvider:active,activeProviders,providers,deletedProviderIds:[...deletedSet],updatedAt:nowISO()});
+  try{writeProviderRuntimeState({activeProvider:active,activeProviders,providers,deletedProviderIds:[...deletedSet],updatedAt:nowISO()});}catch(e){console.warn('[PROVIDER_SECRET_LOCAL_MIGRATION_PENDING]',String(e.message||e).slice(0,140));}
+  try{writeProviderLegacyState({...legacy,activeProvider:active,activeProviders,providers,deletedProviderIds:[...deletedSet],updatedAt:nowISO()});}catch(e){console.warn('[PROVIDER_SECRET_LEGACY_MIGRATION_PENDING]',String(e.message||e).slice(0,140));}
   // Safe one-way backfill: if the newly selected database lacks a provider record,
   // preserve the local Railway-volume provider metadata/secret without overwriting an existing remote entry.
   if(FIREBASE_DATABASE_URL&&firebaseAuthAvailable()){
@@ -11272,9 +11458,38 @@ async function hydrateProviderRuntimeFromFirebase(){
       const k=firebaseSafeKey(id),metaExists=!!remoteMeta[k]||Object.values(remoteMeta).some(v=>String(v?.id||'')===String(id));
       const secretExists=!!remoteSecrets[k]||Object.values(remoteSecrets).some(v=>String(v?.id||'')===String(id));
       try{
-        if(!metaExists){await firebaseWriteJson('config/smmProviders/'+k,{id,name:String(prov.name||id),url:String(prov.url||''),hasKey:!!usableProviderKey(prov.key),updatedAt:nowISO()},6000);const m=await firebaseGetJson('config/smmProviders/'+k,5000);if(!m||String(m.id||'')!==String(id))throw new Error('لم يتم التحقق من بيانات المزود');}
-        if(!secretExists&&usableProviderKey(prov.key)){await firebaseWriteJson('config/smmProviderSecrets/'+k,{id,name:String(prov.name||id),url:String(prov.url||''),key:String(prov.key)},6000);const sec=await firebaseGetJson('config/smmProviderSecrets/'+k,5000);if(!sec||!usableProviderKey(sec.key))throw new Error('لم يتم التحقق من مفتاح المزود');}
+        if(!metaExists){await firebaseWriteJson('config/smmProviders/'+k,{id,name:String(prov.name||id),url:String(prov.url||''),requestFormat:normalizeProviderRequestFormatSetting(prov.requestFormat),hasKey:!!usableProviderKey(prov.key),updatedAt:nowISO()},6000);const m=await firebaseGetJson('config/smmProviders/'+k,5000);if(!m||String(m.id||'')!==String(id))throw new Error('لم يتم التحقق من بيانات المزود');}
+        if(usableProviderKey(prov.key)&&providerEncryptionAvailable()){
+          const stored=remoteSecrets[k]||Object.values(remoteSecrets).find(v=>String(v?.id||'')===String(id))||null;
+          const storedKey=providerCredentialValue(stored);
+          if(!stored || !stored.keyEncrypted || storedKey!==String(prov.key) || !secretEnvelopeUsesActiveKey(stored.keyEncrypted)){
+            const envelope=providerSecretEnvelope(id,prov,{url:String(prov.url||''),requestFormat:normalizeProviderRequestFormatSetting(prov.requestFormat)});
+            await firebaseWriteJson('config/smmProviderSecrets/'+k,envelope,8000);
+            const check=await firebaseGetJson('config/smmProviderSecrets/'+k,8000);
+            const checkKey=providerCredentialValue(check),wanted=String(prov.key);
+            if(!check?.keyEncrypted||checkKey.length!==wanted.length||!crypto.timingSafeEqual(Buffer.from(checkKey,'utf8'),Buffer.from(wanted,'utf8')))throw new Error('لم يتم التحقق من ترحيل مفتاح المزود المشفر');
+          }
+        }
       }catch(e){console.warn('Local provider backfill not confirmed for '+String(id)+': '+String(e.message||e).slice(0,100));}
+    }
+    if(legacySmm&&typeof legacySmm==='object'&&providerCredentialValue(legacySmm)&&providerEncryptionAvailable()){
+      try{
+        const legacyId=normalizeProviderId(legacySmm.id||legacySmm.providerId||'legacy-provider')||'legacy-provider';
+        let check=await firebaseGetJson('config/smmProviderSecrets/'+firebaseSafeKey(legacyId),8000);
+        const checkKey=providerCredentialValue(check),wanted=providerCredentialValue(legacySmm);
+        if(check?.keyEncrypted&&checkKey.length===wanted.length&&crypto.timingSafeEqual(Buffer.from(checkKey,'utf8'),Buffer.from(wanted,'utf8'))){
+          if(!secretEnvelopeUsesActiveKey(check.keyEncrypted)){
+            const envelope=providerSecretEnvelope(legacyId,legacySmm,{url:String(legacySmm.url||''),requestFormat:normalizeProviderRequestFormatSetting(legacySmm.requestFormat)});
+            await firebaseWriteJson('config/smmProviderSecrets/'+firebaseSafeKey(legacyId),envelope,8000);
+            check=await firebaseGetJson('config/smmProviderSecrets/'+firebaseSafeKey(legacyId),8000);
+            const migratedKey=providerCredentialValue(check);
+            if(!check?.keyEncrypted||!secretEnvelopeUsesActiveKey(check.keyEncrypted)||migratedKey.length!==wanted.length||!crypto.timingSafeEqual(Buffer.from(migratedKey,'utf8'),Buffer.from(wanted,'utf8')))throw new Error('تعذر تأكيد إعادة تشفير سجل المزود القديم بالمفتاح الحالي.');
+          }
+          await firebaseDeleteJson('config/smm',8000);
+          const removed=await firebaseGetJson('config/smm',5000);
+          if(removed!==null)throw new Error('تعذر حذف سجل config/smm القديم بعد ترحيل المفتاح المشفر.');
+        }
+      }catch(e){console.warn('[LEGACY_PROVIDER_SECRET_CLEANUP_PENDING]',String(e.message||e).slice(0,140));}
     }
     if(!remoteActiveListPresent){try{await firebaseWriteJson('config/smmActiveProviders',providerActiveMap(activeProviders,providers),5000)}catch(_){}}
     if(String(remoteActive||'')!==String(active||'')){try{await firebaseWriteJson('config/smmActive',active,5000)}catch(_){}}
