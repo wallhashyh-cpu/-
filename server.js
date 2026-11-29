@@ -5,6 +5,199 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const { isPrivateAddress, validateProviderUrl, fetchProviderWithSafeRedirects } = require('./provider-network-security');
 const { mergeBackupPreservingExisting, buildCatalogSnapshotRestoreState, mergeDeletionLedgers, filterCatalogByDeletionLedger } = require('./catalog-backup');
+const ORDER_CACHE_API = (() => {
+const DEFAULT_MAX_ORDERS_PER_USER = 5000;
+const FORBIDDEN_FILE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+function safeOwner(value) {
+  return String(value || '').trim();
+}
+
+function orderOwner(order) {
+  return safeOwner(order?.user || order?.username || order?.userName || order?.customerUsername || order?.customer_username);
+}
+
+function orderIdentity(order) {
+  return String(order?.id || order?.siteOrderId || order?.localId || order?.orderId || order?.order_id || '').trim();
+}
+
+function timestampOf(order) {
+  const value = order?.createdAt || order?.created_at || order?.createdMs || order?.created || '';
+  const parsed = typeof value === 'number' ? value : Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function safeJsonWrite(filePath, value) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const temp = filePath + '.' + process.pid + '.' + crypto.randomBytes(5).toString('hex') + '.tmp';
+  let fd;
+  try {
+    fd = fs.openSync(temp, 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify(value), 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temp, filePath);
+    try {
+      const dirFd = fs.openSync(dir, 'r');
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    } catch (_) { /* Some filesystems do not support directory fsync. */ }
+  } catch (error) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (_) {}
+    }
+    try { fs.rmSync(temp, { force: true }); } catch (_) {}
+    throw error;
+  }
+}
+
+function mergeOrder(previous, incoming, owner) {
+  const merged = { ...(previous || {}), ...(incoming || {}) };
+  for (const [key, value] of Object.entries(previous || {})) {
+    if (merged[key] === undefined || merged[key] === null || merged[key] === '') merged[key] = value;
+  }
+  merged.id = orderIdentity(incoming) || orderIdentity(previous);
+  merged.user = owner;
+  delete merged._cacheSavedAt;
+  return merged;
+}
+
+function createOrderCache(options = {}) {
+  const dataDir = path.resolve(String(options.dataDir || ''));
+  if (!dataDir || dataDir === path.parse(dataDir).root) throw new Error('A dedicated data directory is required for the order cache.');
+  const root = path.join(dataDir, 'orders-cache');
+  const usersDir = path.join(root, 'users');
+  const maxOrdersPerUser = Math.max(100, Math.min(20000, Number(options.maxOrdersPerUser) || DEFAULT_MAX_ORDERS_PER_USER));
+
+  function ensure() {
+    fs.mkdirSync(usersDir, { recursive: true });
+    const readme = path.join(root, 'README_AR.txt');
+    if (!fs.existsSync(readme)) {
+      const message = 'مخزن الطلبات الدائم لصدى العراق.\nتُحفظ هنا نسخ خاصة بكل مستخدم من الطلبات لتسريع العرض والاستعادة بعد إعادة تشغيل الخادم.\nFirebase هو المصدر الأساسي؛ هذا المجلد نسخة محلية مساندة ويجب أن يكون داخل Railway Volume أو مسار تخزين دائم.\nلا ترفع محتويات هذا المجلد داخل ZIP العام ولا تشارك ملفات المستخدمين.\n';
+      try { fs.writeFileSync(readme, message, { encoding: 'utf8', flag: 'wx', mode: 0o600 }); } catch (_) {}
+    }
+  }
+
+  function userFile(username) {
+    const owner = safeOwner(username);
+    if (!owner) throw new Error('Order cache owner is required.');
+    const key = crypto.createHash('sha256').update(owner.toLowerCase()).digest('hex');
+    return path.join(usersDir, key + '.json');
+  }
+
+  function readUserSnapshot(username) {
+    const owner = safeOwner(username);
+    if (!owner) return { username: '', orders: [], updatedAt: '', syncedAt: '' };
+    ensure();
+    try {
+      const value = JSON.parse(fs.readFileSync(userFile(owner), 'utf8'));
+      if (!value || typeof value !== 'object' || Array.isArray(value) || String(value.username || '').toLowerCase() !== owner.toLowerCase() || !Array.isArray(value.orders)) {
+        return { username: owner, orders: [], updatedAt: '', syncedAt: '' };
+      }
+      const orders = value.orders.filter(row => row && typeof row === 'object' && !Array.isArray(row) && orderOwner(row).toLowerCase() === owner.toLowerCase() && orderIdentity(row));
+      return { username: owner, orders, updatedAt: String(value.updatedAt || ''), syncedAt: String(value.syncedAt || ''), source: String(value.source || '') };
+    } catch (_) {
+      return { username: owner, orders: [], updatedAt: '', syncedAt: '' };
+    }
+  }
+
+  function writeUserSnapshot(username, rows, meta = {}) {
+    const owner = safeOwner(username);
+    if (!owner) return { ok: false, error: 'missing-owner' };
+    ensure();
+    const byId = new Map();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row || typeof row !== 'object' || Array.isArray(row) || orderOwner(row).toLowerCase() !== owner.toLowerCase()) continue;
+      const id = orderIdentity(row);
+      if (!id) continue;
+      const prior = byId.get(id);
+      byId.set(id, mergeOrder(prior, row, owner));
+    }
+    const orders = [...byId.values()].sort((a, b) => timestampOf(b) - timestampOf(a)).slice(0, maxOrdersPerUser);
+    const payload = {
+      schemaVersion: 1,
+      username: owner,
+      updatedAt: new Date().toISOString(),
+      syncedAt: String(meta.syncedAt || new Date().toISOString()),
+      source: String(meta.source || 'local'),
+      orderCount: orders.length,
+      orders
+    };
+    const target = userFile(owner);
+    const old = (() => { try { return JSON.parse(fs.readFileSync(target, 'utf8')); } catch (_) { return null; } })();
+    if (old && JSON.stringify(old.orders || []) === JSON.stringify(payload.orders)) {
+      // Avoid rewriting/fsyncing every user's file on each background poll when order data is unchanged.
+      return { ok: true, changed: false, username: owner, orderCount: orders.length, updatedAt: String(old.updatedAt || payload.updatedAt) };
+    }
+    safeJsonWrite(target, payload);
+    return { ok: true, changed: true, username: owner, orderCount: orders.length, updatedAt: payload.updatedAt };
+  }
+
+  function upsertMany(records, meta = {}) {
+    const grouped = new Map();
+    for (const record of Array.isArray(records) ? records : []) {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+      const owner = orderOwner(record);
+      if (!owner || !orderIdentity(record)) continue;
+      const key = owner.toLowerCase();
+      if (!grouped.has(key)) grouped.set(key, { owner, rows: [] });
+      grouped.get(key).rows.push(record);
+    }
+    const results = [];
+    for (const { owner, rows } of grouped.values()) {
+      const current = readUserSnapshot(owner);
+      const byId = new Map(current.orders.map(row => [orderIdentity(row), row]));
+      for (const row of rows) {
+        const id = orderIdentity(row);
+        byId.set(id, mergeOrder(byId.get(id), row, owner));
+      }
+      results.push(writeUserSnapshot(owner, [...byId.values()], meta));
+    }
+    return {
+      ok: true,
+      users: results.length,
+      orders: results.reduce((sum, row) => sum + Number(row.orderCount || 0), 0),
+      changedUsers: results.filter(row => row.changed).length,
+      changed: results.some(row => row.changed),
+      results
+    };
+  }
+
+  function upsert(record, meta = {}) {
+    const result = upsertMany([record], meta);
+    return result.results[0] || { ok: false, error: 'invalid-order' };
+  }
+
+  function migrateLegacy(records) {
+    return upsertMany(Array.isArray(records) ? records : [], { source: 'legacy-orders-json', syncedAt: new Date().toISOString() });
+  }
+
+  function status() {
+    ensure();
+    let users = 0, orders = 0, files = 0;
+    try {
+      for (const name of fs.readdirSync(usersDir)) {
+        if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+        files++;
+        try {
+          const value = JSON.parse(fs.readFileSync(path.join(usersDir, name), 'utf8'));
+          if (!value || !Array.isArray(value.orders)) continue;
+          users++;
+          orders += value.orders.length;
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return { ready: fs.existsSync(usersDir), users, orders, files, maxOrdersPerUser };
+  }
+
+  return { root, usersDir, ensure, readUserSnapshot, writeUserSnapshot, upsert, upsertMany, migrateLegacy, status };
+}
+
+return { createOrderCache, orderOwner, orderIdentity };
+
+})();
+const { createOrderCache, orderOwner: getOrderOwner, orderIdentity: getOrderIdentity } = ORDER_CACHE_API;
 const {URL} = require('url');
 
 const PORT = Number(process.env.PORT || 3000);
@@ -26,6 +219,8 @@ function readStaticAssetBuffer(assetPath){
 // Prefer a Railway Volume or explicit persistent directory; only fall back to release-local data.
 const DATA = path.resolve(process.env.SADA_DATA_DIR || process.env.DATA_DIR || (process.env.RAILWAY_VOLUME_MOUNT_PATH ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, 'sada-data') : (process.env.SADA_NETLIFY_FUNCTION === 'true' ? path.join(require('os').tmpdir(), 'sada-iraq-netlify-data') : LEGACY_DATA)));
 const DATA_IS_EXTERNAL = path.resolve(DATA) !== path.resolve(LEGACY_DATA);
+const ORDER_CACHE = createOrderCache({dataDir:DATA,maxOrdersPerUser:5000});
+const ORDER_PERSISTENCE_CONFIGURED = !!(process.env.RAILWAY_VOLUME_MOUNT_PATH || process.env.SADA_DATA_DIR || process.env.DATA_DIR);
 let SITE_SNOW_CONFIG_CACHE={at:0,value:null};
 // This release intentionally retains no service/section catalog snapshots. Purge those
 // legacy files on startup and after verified deletes so stale catalog rows cannot be restored.
@@ -46,7 +241,7 @@ function purgeCatalogServiceSnapshots(){
 purgeCatalogServiceSnapshots();
 const APP_NAME = 'صدى العراق';
 const APP_VERSION = '4.0';
-const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.59-LIVE-CATALOG-VERSION-PICKER-FIX';
+const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.60-PERSISTENT-ORDER-ARCHIVE-FAST-ORDERS-WALLET-ICON';
 // Keep the owner's admin identity available after packaging, but store only a scrypt hash
 // in the project. Railway variables can still explicitly override this packaged credential.
 function loadBundledAdminAuth(){
@@ -316,6 +511,9 @@ function ensureData() {
       fs.writeFileSync(full,JSON.stringify(def,null,2),'utf8');
     }
   }
+  // Private per-user order snapshots live under DATA/orders-cache and therefore
+  // survive releases only when DATA points to an attached persistent volume.
+  ORDER_CACHE.ensure();
 }
 let SITE_SERVICE_IDS_DIRTY = true;
 let SITE_SERVICE_IDS_CACHE = {count:0,changed:false,ids:0};
@@ -2685,6 +2883,111 @@ async function resolveProviderDiagnosticsInput(body={}){
 function userFromSession(req){ const s=session(req); return (s?.role==='user'||s?.role==='admin') ? String(s.username||'') : ''; }
 function appendJsonLedger(file,entry){ const arr=readJSON(file,[]); const next=Array.isArray(arr)?arr:[]; next.push(entry); writeJSON(file,next.slice(-5000)); }
 
+// Firebase is the canonical order database. These per-user files are a durable read-through
+// archive under DATA, used to render orders immediately after a page refresh or redeploy.
+const USER_ORDER_REMOTE_SYNC = new Map();
+const USER_ORDER_REMOTE_SYNC_TTL_MS = 8000;
+const USER_ORDER_STATUS_REFRESH = new Map();
+let RECENT_ORDER_CACHE_SYNC_RUNNING = false;
+let RECENT_ORDER_CACHE_SYNC_AT = 0;
+let RECENT_ORDER_CACHE_SYNC_ERROR = '';
+const RECENT_ORDER_CACHE_SYNC_INTERVAL_MS = 10_000;
+function upsertOrderLedgerRows(rows){
+  const incoming=Array.isArray(rows)?rows:[];if(!incoming.length)return {changed:false,count:0};
+  const existing=readJSON('orders.json',[]),list=Array.isArray(existing)?existing.slice():[],index=new Map();
+  for(let i=0;i<list.length;i++){const id=getOrderIdentity(list[i]);if(id)index.set(String(id)+'|'+getOrderOwner(list[i]).toLowerCase(),i);}
+  let changed=false;
+  for(const row of incoming){
+    if(!row||typeof row!=='object'||Array.isArray(row)||!getOrderOwner(row)||!getOrderIdentity(row))continue;
+    const id=getOrderIdentity(row),owner=getOrderOwner(row).toLowerCase(),key=id+'|'+owner,at=index.get(key);
+    if(at!==undefined){const prior=list[at]||{};const merged={...prior,...row};for(const [field,value] of Object.entries(prior))if((merged[field]===undefined||merged[field]===null||merged[field]==='')&&value!==undefined&&value!==null&&value!=='')merged[field]=value;if(JSON.stringify(prior)!==JSON.stringify(merged)){list[at]=merged;changed=true;}}
+    else{list.push(row);index.set(key,list.length-1);changed=true;}
+  }
+  if(changed)writeJSON('orders.json',list.slice(-20000));
+  return {changed,count:list.length};
+}
+function updateExistingOrderLedgerRows(rows){
+  const safe=(Array.isArray(rows)?rows:[]).filter(row=>row&&typeof row==='object'&&!Array.isArray(row)&&getOrderOwner(row)&&getOrderIdentity(row));
+  if(!safe.length)return {changed:false,count:0};
+  const existing=readJSON('orders.json',[]),list=Array.isArray(existing)?existing.slice():[],index=new Map();
+  for(let i=0;i<list.length;i++){const id=getOrderIdentity(list[i]);if(id)index.set(String(id)+'|'+getOrderOwner(list[i]).toLowerCase(),i);}
+  let changed=false;
+  for(const row of safe){const key=getOrderIdentity(row)+'|'+getOrderOwner(row).toLowerCase(),at=index.get(key);if(at===undefined)continue;const prior=list[at]||{},merged={...prior,...row};for(const [field,value] of Object.entries(prior))if((merged[field]===undefined||merged[field]===null||merged[field]==='')&&value!==undefined&&value!==null&&value!=='')merged[field]=value;if(JSON.stringify(prior)!==JSON.stringify(merged)){list[at]=merged;changed=true;}}
+  if(changed)writeJSON('orders.json',list.slice(-20000));
+  return {changed,count:list.length};
+}
+function persistOrdersInCache(rows,source='server-sync',options={}){
+  const safe=(Array.isArray(rows)?rows:[]).filter(row=>row&&typeof row==='object'&&!Array.isArray(row)&&getOrderOwner(row)&&getOrderIdentity(row));
+  if(!safe.length)return {ok:true,users:0,orders:0,changed:false};
+  let archive;
+  try{archive=ORDER_CACHE.upsertMany(safe,{source,syncedAt:nowISO()});}
+  catch(error){console.error('[ORDER_CACHE_WRITE_FAILED]',String(error?.message||error).slice(0,180));return {ok:false,error:String(error?.message||error).slice(0,180)};}
+  // Ordinary reads/status polling write only the per-user archive. The shared legacy ledger
+  // is touched only at explicit order creation or to update a row already present there.
+  try{if(options.mirrorLedger===true)upsertOrderLedgerRows(safe);else if(options.updateExistingLedger===true)updateExistingOrderLedgerRows(safe);}catch(error){console.warn('[ORDER_LEDGER_MIRROR_FAILED]',String(error?.message||error).slice(0,140));}
+  return archive;
+}
+function cachedOrdersForUser(username){
+  const owner=String(username||'').trim();if(!owner)return {orders:[],updatedAt:'',syncedAt:''};
+  const snapshot=ORDER_CACHE.readUserSnapshot(owner),local=readJSON('orders.json',[]),byId=new Map();
+  // Archive first, then overlay the host ledger because local status/refund mutations may be newer.
+  for(const row of snapshot.orders||[]){const id=getOrderIdentity(row);if(id)byId.set(id,row);}
+  for(const row of Array.isArray(local)?local:[]){if(!row||row.event||getOrderOwner(row).toLowerCase()!==owner.toLowerCase())continue;const id=getOrderIdentity(row);if(!id)continue;byId.set(id,{...(byId.get(id)||{}),...row});}
+  return {...snapshot,orders:[...byId.values()].sort((a,b)=>(Date.parse(b.updatedAt||b.createdAt||0)||0)-(Date.parse(a.updatedAt||a.createdAt||0)||0))};
+}
+async function syncUserOrdersFromFirebase(username,options={}){
+  const owner=String(username||'').trim();if(!owner)return {ok:true,orders:0,source:'empty'};
+  const key=owner.toLowerCase(),prior=USER_ORDER_REMOTE_SYNC.get(key)||{lastAt:0,inFlight:null,lastError:''};
+  if(prior.inFlight)return prior.inFlight;
+  if(!options.force&&prior.lastAt&&Date.now()-prior.lastAt<USER_ORDER_REMOTE_SYNC_TTL_MS)return {ok:true,skipped:true,source:'recent-sync'};
+  const state={...prior,lastAt:prior.lastAt};
+  const task=(async()=>{
+    const remote=await firebaseGetUserOrders(owner,Math.max(2500,Number(options.timeoutMs)||6500));
+    const rows=collectionEntries(remote.data).map(([firebaseKey,row])=>row&&typeof row==='object'&&!Array.isArray(row)?{...row,id:String(row.id||row.siteOrderId||row.localId||row.orderId||firebaseKey),user:String(row.user||row.username||row.userName||owner),_firebaseKey:String(firebaseKey)}:null).filter(row=>row&&getOrderOwner(row).toLowerCase()===key&&getOrderIdentity(row));
+    const saved=persistOrdersInCache(rows,'firebase-user-sync');
+    const stamp=Date.now();USER_ORDER_REMOTE_SYNC.set(key,{lastAt:stamp,inFlight:null,lastError:''});
+    return {ok:true,orders:rows.length,source:remote.source,cacheChanged:!!saved.changed,syncedAt:new Date(stamp).toISOString()};
+  })().catch(error=>{
+    USER_ORDER_REMOTE_SYNC.set(key,{lastAt:Date.now(),inFlight:null,lastError:String(error?.message||error).slice(0,180)});
+    throw error;
+  });
+  state.inFlight=task;USER_ORDER_REMOTE_SYNC.set(key,state);
+  try{return await task;}finally{const latest=USER_ORDER_REMOTE_SYNC.get(key);if(latest?.inFlight===task)USER_ORDER_REMOTE_SYNC.set(key,{...latest,inFlight:null});}
+}
+function scheduleUserProviderStatusRefresh(username,orders){
+  const owner=String(username||'').trim(),key=owner.toLowerCase();if(!owner||USER_ORDER_STATUS_REFRESH.has(key))return;
+  const candidates=(Array.isArray(orders)?orders:[]).filter(order=>shouldAutoRefreshProviderOrderStatus(order,Date.now())).sort((a,b)=>(Date.parse(a.statusSyncLastAttemptAt||a.lastCheckedAt||0)||0)-(Date.parse(b.statusSyncLastAttemptAt||b.lastCheckedAt||0)||0)).slice(0,4);
+  if(!candidates.length)return;
+  const task=(async()=>{
+    for(const order of candidates){
+      try{
+        await ensureProviderRuntime(String(order.providerId||''));
+        const provider=getProviderById(String(order.providerId||''),{allowSingleFallback:false}).prov;
+        const checked=await checkAndSyncProviderOrderStatus({...order,_firebaseKey:String(order._firebaseKey||order._k||order.firebaseKey||'')},provider,{attempts:1,timeoutMs:3500});
+        if(checked?.order)persistOrdersInCache([{...order,...checked.order,user:owner}],'provider-status-refresh',{updateExistingLedger:true});
+      }catch(error){
+        const retry=await persistProviderStatusRetryState(order,error?.message||error).catch(()=>order);
+        if(retry)persistOrdersInCache([{...order,...retry,user:owner}],'provider-status-retry',{updateExistingLedger:true});
+      }
+    }
+  })().catch(error=>console.warn('[USER_ORDER_STATUS_REFRESH]',String(error?.message||error).slice(0,140))).finally(()=>USER_ORDER_STATUS_REFRESH.delete(key));
+  USER_ORDER_STATUS_REFRESH.set(key,task);
+}
+async function runRecentOrderCacheSync(){
+  if(RECENT_ORDER_CACHE_SYNC_RUNNING||SHUTDOWN_STARTED||!FIREBASE_DATABASE_URL)return;
+  RECENT_ORDER_CACHE_SYNC_RUNNING=true;
+  try{
+    // Firebase push keys are time ordered. This bounded query discovers new orders without
+    // every browser creating its own listener or downloading the entire orders root.
+    const remote=await firebaseGetQueryJson('orders',{orderBy:'"$key"',limitToLast:200},7000);
+    const rows=collectionEntries(remote).map(([firebaseKey,row])=>row&&typeof row==='object'&&!Array.isArray(row)?{...row,id:String(row.id||row.siteOrderId||row.localId||row.orderId||firebaseKey),user:String(row.user||row.username||row.userName||''),_firebaseKey:String(firebaseKey)}:null).filter(row=>row&&getOrderOwner(row)&&getOrderIdentity(row));
+    const result=persistOrdersInCache(rows,'firebase-recent-sync');
+    RECENT_ORDER_CACHE_SYNC_AT=Date.now();RECENT_ORDER_CACHE_SYNC_ERROR='';
+    if(result.changed)console.info('[ORDER_CACHE_SYNC]',JSON.stringify({users:result.users,orders:result.orders,changedUsers:result.changedUsers,intervalMs:RECENT_ORDER_CACHE_SYNC_INTERVAL_MS,persistentStorageConfigured:ORDER_PERSISTENCE_CONFIGURED}));
+  }catch(error){RECENT_ORDER_CACHE_SYNC_ERROR=String(error?.message||error).slice(0,180);if(Date.now()-RECENT_ORDER_CACHE_SYNC_AT>60_000)console.warn('[ORDER_CACHE_SYNC_DEFERRED]',RECENT_ORDER_CACHE_SYNC_ERROR);}
+  finally{RECENT_ORDER_CACHE_SYNC_RUNNING=false;}
+}
+
 let SITE_ORDER_LOCK=Promise.resolve();
 function withSiteOrderLock(fn){ const run=SITE_ORDER_LOCK.catch(()=>{}).then(fn); SITE_ORDER_LOCK=run.finally(()=>{}); return run; }
 async function nextSiteOrderId(){
@@ -2763,8 +3066,9 @@ async function persistOrderToFirebase(order){
   await firebaseWriteJson(pathName,order,10000);
   const check=await firebaseGetJson(pathName,10000);
   if(!check||String(check.id||'')!==String(order.id)||String(check.user||check.username||'')!==String(order.user||order.username||''))throw new Error('فشل التحقق من الطلب بعد حفظه في Firebase.');
+  try{persistOrdersInCache([{...check,_firebaseKey:key}],'firebase-order-write',{mirrorLedger:true});}catch(cacheError){console.warn('[ORDER_CACHE_MIRROR_FAILED]',String(cacheError?.message||cacheError).slice(0,140));}
   invalidateBestSellerCache();
-  return {key,verified:true};
+  return {key,verified:true,cacheSaved:true,persistentStorageConfigured:ORDER_PERSISTENCE_CONFIGURED};
 }
 
 function normalizedPath(p){
@@ -7267,14 +7571,25 @@ async function routeAPI(req,res,urlObj){
     try{
       const saved=await firebaseGetJson('orders/'+firebaseKey,10000);
       if(!saved||typeof saved!=='object'||Array.isArray(saved))return json(res,404,{ok:false,orderSaved:false,error:'لم نعثر على سجل الطلب المحفوظ في Firebase؛ لم نرسل إشعاراً.'});
-      const owner=String(saved.user||saved.username||saved.userName||'').trim().toLowerCase();
+      const owner=String(saved.user||saved.username||saved.userName||'').trim();
       const actor=String(currentSession.username||'').trim().toLowerCase();
-      if(currentSession.role!=='admin'&&(!owner||owner!==actor))return json(res,403,{ok:false,error:'هذا الطلب لا يتبع الحساب الحالي.'});
-      if(['creating_provider','awaiting_provider','draft','reserved'].includes(String(saved.status||'').toLowerCase()))return json(res,409,{ok:false,orderSaved:true,notificationSent:false,error:'الطلب ما زال قيد تأكيد المزود؛ سيُرسل الإشعار بعد اكتمال حفظه.'});
-      const result=await notifyTelegramNewOrder({...saved,id:String(saved.id||saved.siteOrderId||firebaseKey),siteOrderId:String(saved.siteOrderId||saved.id||firebaseKey),_firebaseKey:firebaseKey},{source:'confirmed-firebase-save'});
-      const sent=!!result.primaryOk;
-      if(!sent)console.warn('[TELEGRAM_ORDER_NOTIFY_FAILED]',JSON.stringify({firebaseKey,username:actor,source:'confirmed-firebase-save',error:String(result.description||result.error||'telegram_not_confirmed').slice(0,180),tokenConfigured:!!telegramConfig().token,chatConfigured:!!telegramConfig().activationChat}));
-      return json(res,200,{ok:true,orderSaved:true,notificationSent:sent,alreadySent:!!result.skipped&&!!result.delivered,description:sent?'تم تأكيد إرسال إشعار الطلب.':String(result.description||result.error||'تم حفظ الطلب، لكن لم يتأكد إرسال إشعار Telegram.'),retryable:!sent});
+      if(currentSession.role!=='admin'&&(!owner||owner.toLowerCase()!==actor))return json(res,403,{ok:false,error:'هذا الطلب لا يتبع الحساب الحالي.'});
+      const confirmedOrder={...saved,id:String(saved.id||saved.siteOrderId||saved.localId||firebaseKey),siteOrderId:String(saved.siteOrderId||saved.id||firebaseKey),user:owner,_firebaseKey:firebaseKey};
+      const archived=persistOrdersInCache([confirmedOrder],'client-firebase-order-confirmed',{mirrorLedger:true});
+      const waitingProvider=['creating_provider','awaiting_provider','draft','reserved'].includes(String(saved.status||'').toLowerCase());
+      if(!waitingProvider){
+        const candidateNo=String(saved.publicOrderNo||saved.publicOrderNumber||saved.orderNumber||(/^(?:[3-9]\d{3}|[1-9]\d{4,8})$/.test(String(saved.id||''))?saved.id:'')).trim();
+        const visibleNo=/^(?:[3-9]\d{3}|[1-9]\d{4,8})$/.test(candidateNo)?candidateNo:'قيد الترقيم';
+        createUserNotification(owner,{type:'order_created',orderId:confirmedOrder.siteOrderId,status:String(saved.status||'pending'),title:'تم استلام طلبك #'+visibleNo,message:'تم استلام طلب '+visibleNo+' لخدمة '+String(saved.serviceName||'خدمة')+'، وسيتم تحديث الحالة هنا.',meta:{serviceName:String(saved.serviceName||''),quantity:Number(saved.quantity||0),providerName:String(saved.providerName||''),providerOrderId:String(saved.providerOrderId||'')}});
+      }
+      if(waitingProvider)return json(res,202,{ok:true,orderSaved:true,cacheSaved:!!archived.ok,notificationPending:true,notificationSent:false,persistentStorageConfigured:ORDER_PERSISTENCE_CONFIGURED,description:'تم حفظ الطلب في سجل الحساب؛ يجري تأكيد تنفيذه لدى المزود.'});
+      // The in-app notification and durable archive are saved before Telegram is attempted.
+      // Do not hold the customer's order response open for an external messaging service.
+      notifyTelegramNewOrder({...confirmedOrder},{source:'confirmed-firebase-save'}).then(result=>{
+        const sent=!!result.primaryOk;
+        if(!sent)console.warn('[TELEGRAM_ORDER_NOTIFY_FAILED]',JSON.stringify({firebaseKey,username:actor,source:'confirmed-firebase-save',error:String(result.description||result.error||'telegram_not_confirmed').slice(0,180),tokenConfigured:!!telegramConfig().token,chatConfigured:!!telegramConfig().activationChat}));
+      }).catch(error=>console.warn('[TELEGRAM_ORDER_NOTIFY_FAILED]',String(error?.message||error).slice(0,160)));
+      return json(res,202,{ok:true,orderSaved:true,cacheSaved:!!archived.ok,archiveChanged:!!archived.changed,persistentStorageConfigured:ORDER_PERSISTENCE_CONFIGURED,userNotificationSaved:true,notificationPending:true,description:'تم حفظ الطلب في الأرشيف وإشعار حسابك؛ يجري إرسال إشعار قناة Telegram بالخلفية.'});
     }catch(e){console.warn('[TELEGRAM_ORDER_NOTIFY_ROUTE_ERROR]',String(e.message||e).slice(0,180));return json(res,200,{ok:true,orderSaved:true,notificationSent:false,error:'تم حفظ الطلب، لكن فشل إرسال إشعار Telegram: '+String(e.message||e).slice(0,120),retryable:true});}
   }
   if(p==='/api/admin/catalog/service-membership'&&req.method==='POST'){
@@ -10041,6 +10356,11 @@ async function routeAPI(req,res,urlObj){
     writeJSON('push_tokens.json',registry);appendJsonLedger('push_notifications.json',{id:'PUSH_'+crypto.randomUUID().replace(/-/g,''),title,message,url:link,imageUrl,admin:String(session(req)?.username||ADMIN_USER),sentAt:now,successCount:report.successCount,failureCount:report.failureCount});
     return json(res,report.successCount?200:502,{ok:report.successCount>0,title,targetDevices:unique.length,...report,storageMode:DATA_IS_EXTERNAL?'persistent-volume':'release-local',warning:!DATA_IS_EXTERNAL?'تأكد من ربط Railway Volume حتى تُحفظ صور الإشعارات ورموز الأجهزة بعد إعادة النشر.':'',message:report.successCount?'تم تسليم الإشعار إلى خدمة Firebase للأجهزة المسجلة. هذا لا يضمن عرض كل جهاز إذا كان إذن النظام معطلاً.':'لم تؤكد Firebase تسليم الإشعار لأي جهاز؛ راجع أخطاء الإرسال.'});
   }
+  if(p==='/api/admin/order-storage' && req.method==='GET'){
+    const actor=session(req);if(!actor||actor.role!=='admin')return json(res,403,{ok:false,error:'غير مصرح'});
+    const status=ORDER_CACHE.status();
+    return json(res,200,{ok:true,archiveFolder:'orders-cache/users',ready:status.ready,users:status.users,orders:status.orders,files:status.files,maxOrdersPerUser:status.maxOrdersPerUser,storageMode:DATA_IS_EXTERNAL?'external-data-directory':'release-local',persistentStorageConfigured:ORDER_PERSISTENCE_CONFIGURED,railwayVolumeMounted:!!process.env.RAILWAY_VOLUME_MOUNT_PATH,dataDirectory:DATA,lastRecentSyncAt:RECENT_ORDER_CACHE_SYNC_AT?new Date(RECENT_ORDER_CACHE_SYNC_AT).toISOString():null,lastRecentSyncError:RECENT_ORDER_CACHE_SYNC_ERROR||'',warning:ORDER_PERSISTENCE_CONFIGURED?'تم إعداد مسار بيانات خارجي. تأكد أن المسار مرتبط بـ Railway Volume فعلياً.':'لم يتم رصد Railway Volume أو مسار بيانات خارجي؛ سيُحفظ الأرشيف محلياً داخل بيئة الإصدار وقد يختفي عند إعادة النشر. اربط Railway Volume أولاً.'});
+  }
   if(p==='/api/admin/notifications' && req.method==='GET'){
     if(!isAdmin(req))return json(res,403,{ok:false,error:'غير مصرح'}); return json(res,200,{ok:true,notifications:readNotifications().map(sanitizeNotification)});
   }
@@ -10063,53 +10383,25 @@ async function routeAPI(req,res,urlObj){
   }
   if(p==='/api/user/orders' && req.method==='GET'){
     const s=session(req);if(!s||!['user','admin'].includes(s.role))return json(res,401,{ok:false,error:'يجب تسجيل الدخول'});
-    const username=String(s.username||''),merged=new Map(),firebaseKeyById=new Map();
-    const add=(o,key='',source='')=>{if(!o||typeof o!=='object'||o.event||String(o.user||o.username||o.userName||'')!==username)return;const id=String(o.id||o.siteOrderId||o.localId||o.orderId||o.order_id||key||'');if(!id)return;const old=merged.get(id)||{};merged.set(id,{...old,...o,id:String(o.id||old.id||id),user:username,_k:String(o._k||o.firebaseKey||key||old._k||''),source:source||old.source||'local'});if(source==='firebase')firebaseKeyById.set(id,String(key||''));};
-    for(const o of readJSON('orders.json',[]))add(o,o.id,'hosting-file');
-    let firebaseAvailable=false,warning='',firebaseOrderSource='hosting-file';try{const remoteResult=await firebaseGetUserOrders(username,8000);firebaseAvailable=true;firebaseOrderSource=remoteResult.source==='firebase-index-fallback'?'hosting-file+firebase-index-fallback':'hosting-file+firebase';for(const [key,o] of collectionEntries(remoteResult.data))add(o,key,'firebase');}catch(e){warning='تعذر قراءة طلبات هذا المستخدم من Firebase؛ تم عرض طلبات الخادم المحفوظة. '+String(e.message||e).slice(0,100);}
-    const mergedRows=[...merged.values()];
-    // Existing REQ_* IDs stay as internal tracking IDs, while older records receive a permanent public number starting at 3000.
-    const needsNumber=mergedRows.filter(o=>{if(o.legacyHistory)return false;const p=String(o.publicOrderNo||'').trim(),id=String(o.id||'').trim();const validPublic=/^\d{1,9}$/.test(p)&&Number(p)>=3000;const numericId=/^\d{1,9}$/.test(id)&&Number(id)>=3000;return !validPublic&&!numericId;}).sort((a,b)=>(Date.parse(a.createdAt||0)||0)-(Date.parse(b.createdAt||0)||0));
-    if(firebaseAvailable&&needsNumber.length){
-      const localRows=readJSON('orders.json',[]);let localChanged=false;
-      for(const order of needsNumber){
-        try{
-          const number=await nextPublicOrderNumber();
-          const remoteKey=firebaseKeyById.get(String(order.id||''));
-          // Update only the existing Firebase child. If the order is local-only, persist and verify the whole order, never create a number-only ghost node.
-          if(remoteKey)await firebaseWriteJson('orders/'+remoteKey+'/publicOrderNo',number,6000);
-          else await persistOrderToFirebase({...order,publicOrderNo:number});
-          order.publicOrderNo=number;
-          for(let i=0;i<localRows.length;i++){const row=localRows[i];if(row&&!row.event&&String(row.id||row.localId||'')===String(order.id)&&String(row.user||row.username||'')===username){localRows[i]={...row,publicOrderNo:number};localChanged=true;}}
-        }catch(e){warning=(warning?warning+' ':'')+'تعذر ترقيم بعض الطلبات القديمة تلقائياً؛ '+String(e.message||e).slice(0,90);}
-      }
-      if(localChanged)writeJSON('orders.json',localRows);
-    }
-    // Auto-check unconfirmed provider orders when the user opens/refreshes "My Orders".
-    // A bounded batch and short cooldown prevent repeated provider calls on every page render.
-    const refreshNow=Date.now();let refreshedProviderStatuses=0;
-    const statusCandidates=mergedRows.filter(o=>shouldAutoRefreshProviderOrderStatus(o,refreshNow)).sort((a,b)=>{
-      // Fair rotation: check the least recently checked active order first, so a
-      // busy customer cannot starve older pending/processing orders behind two new ones.
-      const aLast=Date.parse(a.statusSyncLastAttemptAt||a.lastCheckedAt||0)||0;
-      const bLast=Date.parse(b.statusSyncLastAttemptAt||b.lastCheckedAt||0)||0;
-      return aLast-bLast||((Date.parse(a.createdAt||0)||0)-(Date.parse(b.createdAt||0)||0));
-    }).slice(0,4);
-    for(const order of statusCandidates){
-      try{
-        await ensureProviderRuntime(String(order.providerId||''));
-        const provider=getProviderById(String(order.providerId||''),{allowSingleFallback:false}).prov;
-        const checked=await checkAndSyncProviderOrderStatus({...order,_firebaseKey:String(order._k||order.firebaseKey||firebaseKeyById.get(String(order.id||''))||'')},provider,{attempts:1,timeoutMs:3500});
-        Object.assign(order,checked.order||{});
-        if(checked.ok)refreshedProviderStatuses++;
-      }catch(e){
-        const retry=await persistProviderStatusRetryState(order,e.message||e).catch(()=>order);
-        Object.assign(order,retry||{});
-      }
-    }
-    const orders=mergedRows.sort((a,b)=>(Date.parse(b.createdAt||0)||0)-(Date.parse(a.createdAt||0)||0)).slice(0,500);
+    const username=String(s.username||'');
+    let snapshot=cachedOrdersForUser(username);
+    let warning='',syncPending=false;
+    const syncState=USER_ORDER_REMOTE_SYNC.get(username.toLowerCase())||{lastAt:0,lastError:''};
+    const shouldSync=!syncState.lastAt||Date.now()-syncState.lastAt>=USER_ORDER_REMOTE_SYNC_TTL_MS;
+    let syncPromise=null;
+    if(shouldSync){syncPromise=syncUserOrdersFromFirebase(username).catch(error=>{warning='تعذر تحديث نسخة الطلبات من Firebase حالياً؛ عُرضت آخر نسخة محفوظة. '+String(error?.message||error).slice(0,90);return {ok:false,error:String(error?.message||error)};});syncPending=true;}
+    // Users with an archive receive it immediately. Only a first-time empty archive waits briefly
+    // for Firebase; a slow provider is never allowed to delay the order list.
+    if(!snapshot.orders.length&&syncPromise){await Promise.race([syncPromise,new Promise(resolve=>setTimeout(resolve,1800))]);snapshot=cachedOrdersForUser(username);}
+    const state=USER_ORDER_REMOTE_SYNC.get(username.toLowerCase());
+    if(state?.lastError&&!warning)warning='تعذر تحديث Firebase في آخر محاولة؛ نحتفظ بالسجل المحفوظ ونعيد المحاولة تلقائياً.';
+    const byId=new Map();
+    for(const order of snapshot.orders){const id=getOrderIdentity(order);if(!id||getOrderOwner(order).toLowerCase()!==username.toLowerCase())continue;byId.set(id,{...order,id,user:username,_k:String(order._firebaseKey||order.firebaseKey||order._k||'')});}
+    const orders=[...byId.values()].sort((a,b)=>(Date.parse(b.updatedAt||b.createdAt||0)||0)-(Date.parse(a.updatedAt||a.createdAt||0)||0)).slice(0,500);
+    // Provider status checks run separately and update the archive for the next refresh.
+    scheduleUserProviderStatusRefresh(username,orders);
     const visibleOrders=s.role==='admin'?orders:orders.map(publicUserOrderRow).filter(Boolean);
-    return json(res,200,{ok:true,orders:visibleOrders,refreshedProviderStatuses,source:firebaseAvailable?firebaseOrderSource:'hosting-file',warning:warning||undefined});
+    return json(res,200,{ok:true,orders:visibleOrders,refreshedProviderStatuses:0,source:'persistent-order-cache',cacheUpdatedAt:String(snapshot.updatedAt||''),syncPending:!!syncPending,storageMode:DATA_IS_EXTERNAL?'external-data-directory':'release-local',persistentStorageConfigured:ORDER_PERSISTENCE_CONFIGURED,warning:warning||undefined});
   }
   if(p==='/api/user/summary' && req.method==='GET'){
     const s=session(req);if(!s||!['user','admin'].includes(s.role))return json(res,401,{ok:false,error:'يجب تسجيل الدخول'});
@@ -11069,6 +11361,7 @@ async function runBundledLegacySeedBootstrap(){
 }
 
 ensureData();
+try{const migrated=ORDER_CACHE.migrateLegacy(readJSON('orders.json',[]));if(migrated.changed)console.info('[ORDER_CACHE_MIGRATION]',JSON.stringify({users:migrated.users,orders:migrated.orders}));}catch(error){console.error('[ORDER_CACHE_MIGRATION_FAILED]',String(error?.message||error).slice(0,180));}
 purgeCatalogServiceSnapshots(); // Also purge snapshots copied from legacy release-local DATA by ensureData().
 ensureTelegramDefaults();
 // Startup must never move, hide, or delete service rows/categories. Imports require an explicit admin action.
@@ -11359,7 +11652,7 @@ const server=http.createServer(async (req,res)=>{
     const u=new URL(req.url,`http://${req.headers.host||'localhost'}`);
     if(u.pathname==='/healthz'&&req.method==='GET'){
       const mem=process.memoryUsage();
-      return json(res,200,{ok:true,status:'ready',version:APP_VERSION,buildId:BUILD_ID,uptimeSeconds:Math.floor(process.uptime()),memory:{rssMB:Number((mem.rss/1048576).toFixed(1)),heapUsedMB:Number((mem.heapUsed/1048576).toFixed(1))},checkedAt:nowISO()});
+      return json(res,200,{ok:true,status:'ready',version:APP_VERSION,buildId:BUILD_ID,uptimeSeconds:Math.floor(process.uptime()),orderArchiveReady:fs.existsSync(ORDER_CACHE.usersDir),persistentStorageConfigured:ORDER_PERSISTENCE_CONFIGURED,memory:{rssMB:Number((mem.rss/1048576).toFixed(1)),heapUsedMB:Number((mem.heapUsed/1048576).toFixed(1))},checkedAt:nowISO()});
     }
     res._acceptEncoding=String(req.headers['accept-encoding']||'');
     // Never compress authentication/session or Telegram secret-management responses.
@@ -11456,7 +11749,8 @@ if(process.env.SADA_NETLIFY_FUNCTION==='true'){
   Promise.allSettled([hydrateProviderRuntimeFromFirebase(),hydrateTelegramChannelsFromFirebase(),hydrateApiServicesFromFirebase()]).then(()=>{
     // The bundled Base44 dump was removed from this release. Only the explicitly configured Firebase is used.
     if(process.env.NODE_ENV!=='test'){
-      setTimeout(()=>{runOrderAuditMonitor().catch(()=>{});runTelegramNewOrdersMonitor().catch(()=>{});runRefundReconciliationMonitor().catch(()=>{});runProviderRejectionRefundMonitor().catch(()=>{});},3000).unref();
+      setTimeout(()=>{runRecentOrderCacheSync().catch(()=>{});runOrderAuditMonitor().catch(()=>{});runTelegramNewOrdersMonitor().catch(()=>{});runRefundReconciliationMonitor().catch(()=>{});runProviderRejectionRefundMonitor().catch(()=>{});},2500).unref();
+      setInterval(()=>{runRecentOrderCacheSync().catch(()=>{});},RECENT_ORDER_CACHE_SYNC_INTERVAL_MS).unref();
       setInterval(()=>{runOrderAuditMonitor().catch(()=>{});runTelegramNewOrdersMonitor().catch(()=>{});runRefundReconciliationMonitor().catch(()=>{});runProviderRejectionRefundMonitor().catch(()=>{});},60*1000).unref();
     }
   });
