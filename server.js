@@ -46,7 +46,7 @@ function purgeCatalogServiceSnapshots(){
 purgeCatalogServiceSnapshots();
 const APP_NAME = 'صدى العراق';
 const APP_VERSION = '4.0';
-const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.56-SERVER-SERVICEKEY-ALIASES-CATALOG-INDEX';
+const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.58-ROOT-CATALOG-STARTUP-WALLET-FIX';
 // Keep the owner's admin identity available after packaging, but store only a scrypt hash
 // in the project. Railway variables can still explicitly override this packaged credential.
 function loadBundledAdminAuth(){
@@ -3297,7 +3297,7 @@ function firebaseServiceAccount(){
   return status.value;
 }
 function firebaseServiceAccountConfigured(){return firebaseServiceAccountStatus().ok;}
-let firebaseGoogleAuth=null,firebaseGoogleAuthKey='';
+let firebaseGoogleAuth=null,firebaseGoogleAuthKey='',firebaseAuthContextInFlight=null;
 async function firebaseAuthContext(){
   if(!FIREBASE_DATABASE_URL)throw new Error('رابط قاعدة Firebase المضمّن غير مضبوط؛ لم تتم الكتابة إلى أي قاعدة أخرى.');
   let dbUrl;try{dbUrl=new URL(FIREBASE_DATABASE_URL)}catch(_){throw new Error('FIREBASE_DATABASE_URL ليس رابطاً صالحاً.');}
@@ -3310,17 +3310,29 @@ async function firebaseAuthContext(){
   const account=firebaseServiceAccount();
   if(!account)throw new Error('يلزم إعداد سر FIREBASE_SERVICE_ACCOUNT_JSON (أو FIREBASE_SERVICE_ACCOUNT_BASE64) في الاستضافة؛ لم تتم الكتابة إلى قاعدة البيانات.');
   const key=String(account.client_email)+'|'+String(account.private_key).slice(-80);
-  if(!firebaseGoogleAuth||firebaseGoogleAuthKey!==key){const {GoogleAuth}=require('google-auth-library');firebaseGoogleAuth=new GoogleAuth({credentials:account,scopes:['https://www.googleapis.com/auth/firebase.database','https://www.googleapis.com/auth/userinfo.email']});firebaseGoogleAuthKey=key;}
-  const client=await firebaseGoogleAuth.getClient();const access=await client.getAccessToken();const token=typeof access==='string'?access:access?.token;
-  if(!token)throw new Error('تعذر إنشاء رمز وصول لحساب خدمة Firebase.');
-  return {queryAuth:'',headers:{Authorization:'Bearer '+token}};
+  if(!firebaseGoogleAuth||firebaseGoogleAuthKey!==key){const {GoogleAuth}=require('google-auth-library');firebaseGoogleAuth=new GoogleAuth({credentials:account,scopes:['https://www.googleapis.com/auth/firebase.database','https://www.googleapis.com/auth/userinfo.email']});firebaseGoogleAuthKey=key;firebaseAuthContextInFlight=null;}
+  // Coalesce concurrent OAuth token refreshes. Catalog hydration and dashboard reads often
+  // start several Firebase requests together; they should share one credential handshake.
+  if(firebaseAuthContextInFlight)return firebaseAuthContextInFlight;
+  const tokenTask=(async()=>{const client=await firebaseGoogleAuth.getClient();const access=await client.getAccessToken();const token=typeof access==='string'?access:access?.token;if(!token)throw new Error('تعذر إنشاء رمز وصول لحساب خدمة Firebase.');return {queryAuth:'',headers:{Authorization:'Bearer '+token}}})();
+  // Bound the shared token handshake itself. If Google OAuth stalls, later requests
+  // must not inherit a permanently pending promise from the first request.
+  const task=firebaseWithTimeout(tokenTask,7000,'Google OAuth token');
+  firebaseAuthContextInFlight=task;
+  try{return await task;}finally{if(firebaseAuthContextInFlight===task)firebaseAuthContextInFlight=null;}
 }
 function firebasePathUrl(pathname,queryAuth=''){
   const path=String(pathname||'').replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
   const u=new URL(FIREBASE_DATABASE_URL+'/'+path+'.json');if(queryAuth)u.searchParams.set('auth',queryAuth);return u;
 }
 async function firebaseRequest(pathname,method='GET',value=undefined,timeoutMs=8000,extraHeaders={}){
-  const auth=await firebaseAuthContext(),u=firebasePathUrl(pathname,auth.queryAuth),controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);
+  const startedAt=Date.now();
+  // Include Google OAuth token acquisition in the same operation deadline; previously
+  // the network timer started only after auth completed, so a stuck token refresh could
+  // leave page/API requests waiting far beyond their advertised timeout.
+  const auth=await firebaseWithTimeout(firebaseAuthContext(),timeoutMs,'authorization');
+  const remaining=Math.max(250,Number(timeoutMs||8000)-(Date.now()-startedAt));
+  const u=firebasePathUrl(pathname,auth.queryAuth),controller=new AbortController(),timer=setTimeout(()=>controller.abort(),remaining);
   try{
     const headers={'Accept':'application/json',...auth.headers,...extraHeaders};const opts={method,headers,signal:controller.signal};
     if(value!==undefined){headers['Content-Type']='application/json';opts.body=JSON.stringify(value);}
@@ -3375,9 +3387,10 @@ async function firebaseGetJson(pathname,timeoutMs=8000){
 // Indexed Firebase Realtime Database query. This lets admin screens and monitors read only
 // a bounded/relevant subset rather than downloading the entire root node.
 async function firebaseGetQueryJson(pathname,query={},timeoutMs=8000){
-  const auth=await firebaseAuthContext(),u=firebasePathUrl(pathname,auth.queryAuth);
+  const startedAt=Date.now();
+  const auth=await firebaseWithTimeout(firebaseAuthContext(),timeoutMs,'query-authorization'),u=firebasePathUrl(pathname,auth.queryAuth);
   for(const [key,value] of Object.entries(query||{}))if(value!==undefined&&value!==null)u.searchParams.set(String(key),String(value));
-  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeoutMs);
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),Math.max(250,Number(timeoutMs||8000)-(Date.now()-startedAt)));
   try{
     const r=await fetch(u,{method:'GET',headers:{'Accept':'application/json',...auth.headers},signal:controller.signal,redirect:'error'});
     const text=await r.text();let data=null;try{data=text?JSON.parse(text):null}catch(_){data=text;}
@@ -7719,7 +7732,7 @@ async function routeAPI(req,res,urlObj){
     const force=urlObj.searchParams.get('fresh')==='1';
     const snapshotEpoch=CATALOG_SNAPSHOT_EPOCH;
     const cached=CATALOG_SNAPSHOT_CACHE.get(cacheKey);
-    if(!force&&cached&&Date.now()-cached.at<4500)return json(res,200,{...cached.payload,cached:true});
+    if(!force&&cached&&Date.now()-cached.at<15000)return json(res,200,{...cached.payload,cached:true});
     let pending=null,ownsPending=false;
     try{
       pending=!force?CATALOG_SNAPSHOT_IN_FLIGHT.get(cacheKey):null;
@@ -8844,7 +8857,7 @@ async function routeAPI(req,res,urlObj){
           return {write:true,value:next,result:{status:'rejected',payment:next}};
         },10000,8);
         if(tx.result?.error)return json(res,409,{ok:false,error:tx.result.error==='already-approved'?'طلب الشحن تمت الموافقة عليه ولا يمكن رفضه.':'طلب الشحن قيد المعالجة أو تغيرت حالته؛ حدّث القائمة.'});
-        ADMIN_PAYMENTS_CACHE={at:0,value:null,promise:null,limit:0};ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};ADMIN_DASHBOARD_RETRY_AFTER=0;
+        ADMIN_PAYMENTS_CACHE={at:0,value:null,promise:null,limit:0};ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};ADMIN_DASHBOARD_RETRY_AFTER=0;invalidatePersistedAdminDashboardSnapshot();
         return json(res,200,{ok:true,status:'rejected',idempotent:!!tx.result?.alreadyDone});
       }
       // Claim pending approval first. Retrying a stuck `processing` payment is safe because the user's
@@ -8882,7 +8895,7 @@ async function routeAPI(req,res,urlObj){
       const balanceIQD=Number(creditTx.result?.balanceIQD??creditTx.value?.balance??0),event=creditTx.result?.event||null;
       if(event){appendJsonLedger('balance_ledger.json',event);await firebaseWriteJson('balanceLedger/'+event.id,event,8000).catch(e=>console.warn('Payment approval ledger mirror failed:',String(e.message||e).slice(0,100)));}
       await firebasePatchJson(paymentPath,{status:'approved',approvedAt:nowISO(),approvedBy:String(session(req)?.username||ADMIN_USER),creditedAmountIQD:Number(amountIQD.toFixed(4)),creditedBalanceIQD:balanceIQD,approvalEventId:event?.id||null,processingType:null,processingAt:null},12000);
-      ADMIN_PAYMENTS_CACHE={at:0,value:null,promise:null,limit:0};ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};ADMIN_DASHBOARD_RETRY_AFTER=0;
+      ADMIN_PAYMENTS_CACHE={at:0,value:null,promise:null,limit:0};ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};ADMIN_DASHBOARD_RETRY_AFTER=0;invalidatePersistedAdminDashboardSnapshot();
       return json(res,200,{ok:true,status:'approved',username,balanceIQD,balanceUSD:Number((balanceIQD/FIXED_RATE).toFixed(6)),idempotent:!!creditTx.result?.alreadyCredited});
     }catch(e){return json(res,503,{ok:false,error:'تعذر تثبيت قرار الشحن بالكامل. حدّث القائمة؛ إعادة المحاولة لا تضيف الرصيد مرتين. '+String(e.message||e).slice(0,150)});}
   }
@@ -9324,7 +9337,7 @@ async function routeAPI(req,res,urlObj){
     catch(e){try{writeJSON('services.json',rootBefore);SITE_SERVICE_IDS_DIRTY=true;}catch(_){}return json(res,503,{ok:false,error:'تعذر تأكيد تحديث الخدمات في Firebase؛ لم نعلن التحديث نجاحاً. '+String(e.message||e).slice(0,160)});}
   }
   if(p==='/api/admin/sync-users' && req.method==='POST'){
-    if(!isAdmin(req))return json(res,403,{ok:false,error:'غير مصرح'});const b=await bodyJSON(req);const list=Array.isArray(b.users)?b.users:[];const store=readJSON('users.json',{users:{}});let n=0;for(const x of list.slice(0,10000)){const u=String(x?.username||'').trim();const bal=Number(x?.balance);if(!u||!Number.isFinite(bal)||bal<0)continue;store.users[u]={...(store.users[u]||{name:u,role:'user'}),balance:Number(bal.toFixed(4)),totalSpent:Number(x?.totalSpent||store.users[u]?.totalSpent||0),totalOrders:Number(x?.totalOrders||store.users[u]?.totalOrders||0),discountPct:Number(x?.discountPct??store.users[u]?.discountPct??0)};n++;}writeJSON('users.json',store);ADMIN_USERS_COUNT_CACHE={at:0,value:null};ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};ADMIN_DASHBOARD_RETRY_AFTER=0;return json(res,200,{ok:true,count:n});
+    if(!isAdmin(req))return json(res,403,{ok:false,error:'غير مصرح'});const b=await bodyJSON(req);const list=Array.isArray(b.users)?b.users:[];const store=readJSON('users.json',{users:{}});let n=0;for(const x of list.slice(0,10000)){const u=String(x?.username||'').trim();const bal=Number(x?.balance);if(!u||!Number.isFinite(bal)||bal<0)continue;store.users[u]={...(store.users[u]||{name:u,role:'user'}),balance:Number(bal.toFixed(4)),totalSpent:Number(x?.totalSpent||store.users[u]?.totalSpent||0),totalOrders:Number(x?.totalOrders||store.users[u]?.totalOrders||0),discountPct:Number(x?.discountPct??store.users[u]?.discountPct??0)};n++;}writeJSON('users.json',store);ADMIN_USERS_COUNT_CACHE={at:0,value:null};ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};ADMIN_DASHBOARD_RETRY_AFTER=0;invalidatePersistedAdminDashboardSnapshot();return json(res,200,{ok:true,count:n});
   }
   if(p==='/api/admin/profit/real'&&req.method==='GET'){
     if(!isAdmin(req))return json(res,403,{ok:false,error:'غير مصرح'});
@@ -9362,15 +9375,19 @@ async function routeAPI(req,res,urlObj){
     };
     const startRefresh=()=>{
       const refreshPromise=(async()=>{
+        const firebaseReadsStartedAt=Date.now(),firebaseReadTimingMs={};
+        const timedRead=(name,work)=>{const started=Date.now();return Promise.resolve().then(work).finally(()=>{firebaseReadTimingMs[name]=Date.now()-started;});};
         const localUsersStore=readJSON('users.json',{users:{}}),localUsers=localUsersStore&&localUsersStore.users&&typeof localUsersStore.users==='object'?localUsersStore.users:{};
         const localOrders=readJSON('orders.json',[]),localPayments=readJSON('payments.json',[]);
         const cachedUserKeys=ADMIN_USERS_COUNT_CACHE.value&&nowMs-ADMIN_USERS_COUNT_CACHE.at<30000?ADMIN_USERS_COUNT_CACHE.value:null;
+        if(cachedUserKeys)firebaseReadTimingMs.users=0;
         const settled=await Promise.allSettled([
-          cachedUserKeys?Promise.resolve(cachedUserKeys):firebaseGetQueryJson('users',{shallow:'true'},6500),
-          firebaseGetJson('orders',12000),
-          firebaseGetQueryJson('payments',{orderBy:'"$key"',limitToLast:300},6500),
-          getStatsResetState()
+          cachedUserKeys?Promise.resolve(cachedUserKeys):timedRead('users',()=>firebaseGetQueryJson('users',{shallow:'true'},6500)),
+          timedRead('orders',()=>firebaseGetJson('orders',12000)),
+          timedRead('payments',()=>firebaseGetQueryJson('payments',{orderBy:'"$key"',limitToLast:300},6500)),
+          timedRead('statsReset',()=>getStatsResetState())
         ]);
+        const firebaseReadElapsedMs=Date.now()-firebaseReadsStartedAt;
         const value=i=>settled[i]?.status==='fulfilled'?settled[i].value:null;
         const error=i=>settled[i]?.status==='rejected'?String(settled[i].reason?.message||settled[i].reason).slice(0,140):'';
         const remoteUserKeys=value(0),remoteOrders=value(1),remotePayments=value(2),resetState=value(3)||{resetAt:readJSON('stats_state.json',{resetAt:null}).resetAt||null,source:'local-fallback'};
@@ -9407,20 +9424,25 @@ async function routeAPI(req,res,urlObj){
           const knownAdmin=new Set([String(ADMIN_USER||'').toLowerCase(),...Object.entries(localUsers).filter(([,u])=>String(u?.role||'')==='admin').flatMap(([k,u])=>[String(k||'').toLowerCase(),String(u?.username||'').toLowerCase()])].filter(Boolean));
           usersCount=keys.filter(k=>!knownAdmin.has(String(k).toLowerCase())).length;usersApproximate=false;usersCountSource='firebase-shallow-keys';
         }
-        let payload={ok:true,source:allFirebaseReadsFailed?'local-ledger-preview':(anyFirebaseReadFailed?'server-firebase-partial':'server-firebase+hosting-ledger'),firebasePartial:anyFirebaseReadFailed,firebaseReadStatus,users:usersCount,usersApproximate,usersCountSource,orders:orders.length,ordersApproximate:!ordersReadOk,revenueIQD,revenueApproximate:!ordersReadOk,pendingOrders,pendingOrdersApproximate:!ordersReadOk,pendingPayments,pendingPaymentsApproximate:!paymentsReadOk,statsResetAt:resetState.resetAt||null,checkedAt:nowISO(),window:{orders:orders.length,payments:Math.min(300,payMap.size)},warning:[...firebaseReadFailures.map(([name,message])=>'/'+name+': '+message),resetWarning].filter(Boolean).join(' | ')||undefined};
+        let payload={ok:true,source:allFirebaseReadsFailed?'local-ledger-preview':(anyFirebaseReadFailed?'server-firebase-partial':'server-firebase+hosting-ledger'),firebasePartial:anyFirebaseReadFailed,firebaseReadStatus,firebaseReadTimingMs,firebaseReadElapsedMs,users:usersCount,usersApproximate,usersCountSource,orders:orders.length,ordersApproximate:!ordersReadOk,revenueIQD,revenueApproximate:!ordersReadOk,pendingOrders,pendingOrdersApproximate:!ordersReadOk,pendingPayments,pendingPaymentsApproximate:!paymentsReadOk,statsResetAt:resetState.resetAt||null,checkedAt:nowISO(),window:{orders:orders.length,payments:Math.min(300,payMap.size)},warning:[...firebaseReadFailures.map(([name,message])=>'/'+name+': '+message),resetWarning].filter(Boolean).join(' | ')||undefined};
+        console.info('[ADMIN_DASHBOARD_FIREBASE_READ]',JSON.stringify({elapsedMs:firebaseReadElapsedMs,pathsMs:firebaseReadTimingMs,status:firebaseReadStatus}));
         if(allFirebaseReadsFailed){
           const localPreview=previewFromLocal();
-          payload={...localPreview,warning:payload.warning||'تعذر التحقق من قراءة Firebase؛ الأرقام المحلية تقديرية فقط.',firebasePartial:true,firebaseReadStatus};
+          payload={...localPreview,warning:payload.warning||'تعذر التحقق من قراءة Firebase؛ الأرقام المحلية تقديرية فقط.',firebasePartial:true,firebaseReadStatus,firebaseReadTimingMs,firebaseReadElapsedMs};
         }
         // Never overwrite a previously confirmed Firebase snapshot with approximate
         // local data just because a later refresh was denied or timed out.
         const previous=ADMIN_DASHBOARD_CACHE.value;
         const previousConfirmed=previous&&previous.source!=='local-ledger-preview'&&!previous.usersApproximate&&!previous.ordersApproximate&&!previous.revenueApproximate&&!previous.pendingOrdersApproximate&&!previous.pendingPaymentsApproximate;
         if(anyFirebaseReadFailed&&previousConfirmed){
-          payload={...previous,stale:true,firebasePartial:true,firebaseReadStatus,warning:'تعذر تحديث بعض مسارات Firebase؛ نعرض آخر إحصائيات مؤكدة دون استبدالها ببيانات محلية. '+payload.warning,checkedAt:previous.checkedAt};
+          payload={...previous,stale:true,firebasePartial:true,firebaseReadStatus,firebaseReadTimingMs,firebaseReadElapsedMs,warning:'تعذر تحديث بعض مسارات Firebase؛ نعرض آخر إحصائيات مؤكدة دون استبدالها ببيانات محلية. '+payload.warning,checkedAt:previous.checkedAt};
         }
         ADMIN_DASHBOARD_RETRY_AFTER=anyFirebaseReadFailed?Date.now()+15000:0;
         ADMIN_DASHBOARD_CACHE={at:Date.now(),value:payload,promise:null};
+        if(!anyFirebaseReadFailed&&payload.source==='server-firebase+hosting-ledger'&&payload.usersApproximate===false&&payload.ordersApproximate===false&&payload.revenueApproximate===false&&payload.pendingOrdersApproximate===false&&payload.pendingPaymentsApproximate===false){
+          try{const state=readJSON('stats_state.json',{});writeJSON('stats_state.json',{...state,dashboardSnapshot:{savedAt:Date.now(),payload:{...payload,stale:false,restoredFromPersistent:false}}});}
+          catch(error){console.warn('[ADMIN_DASHBOARD_SNAPSHOT_PERSIST]',String(error?.message||error).slice(0,140));}
+        }
         return payload;
       })();
       ADMIN_DASHBOARD_CACHE.promise=refreshPromise;
@@ -9429,6 +9451,16 @@ async function routeAPI(req,res,urlObj){
       });
       return refreshPromise;
     };
+    // Restore the last Firebase-confirmed dashboard snapshot from the persistent data
+    // directory after a Railway restart. It is marked stale and refreshed in the background;
+    // an old exact value is preferable to a fabricated empty preview, but is never presented as fresh.
+    if(!ADMIN_DASHBOARD_CACHE.value){
+      try{
+        const saved=readJSON('stats_state.json',{}),record=saved?.dashboardSnapshot,payload=record?.payload,savedAt=Number(record?.savedAt||Date.parse(payload?.checkedAt)||0);
+        const confirmed=payload&&payload.ok===true&&payload.source==='server-firebase+hosting-ledger'&&payload.usersApproximate===false&&payload.ordersApproximate===false&&payload.revenueApproximate===false&&payload.pendingOrdersApproximate===false&&payload.pendingPaymentsApproximate===false;
+        if(confirmed&&Number.isFinite(savedAt)&&savedAt>0){const age=nowMs-savedAt;ADMIN_DASHBOARD_CACHE={at:savedAt,value:{...payload,stale:age>=30000,restoredFromPersistent:true},promise:null};}
+      }catch(error){console.warn('[ADMIN_DASHBOARD_SNAPSHOT_RESTORE]',String(error?.message||error).slice(0,140));}
+    }
     if(ADMIN_DASHBOARD_CACHE.value){
       const fresh=nowMs-ADMIN_DASHBOARD_CACHE.at<30000;
       const isLocalPreview=ADMIN_DASHBOARD_CACHE.value.source==='local-ledger-preview';
@@ -9454,7 +9486,7 @@ async function routeAPI(req,res,urlObj){
       writeJSON('stats_state.json',{resetAt:now});
       STATS_RESET_CACHE={at:Date.now(),resetAt:now,source:'firebase'};
       PUBLIC_SITE_ORDER_STATS_CACHE={at:0,value:null};PUBLIC_SITE_ORDER_STATS_PROMISE=null;
-      ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};ADMIN_DASHBOARD_RETRY_AFTER=0;
+      ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};ADMIN_DASHBOARD_RETRY_AFTER=0;invalidatePersistedAdminDashboardSnapshot();
       return json(res,200,{ok:true,resetAt:now,source:'firebase',preservedOriginalRecords:true});
     }catch(error){return json(res,503,{ok:false,error:'تعذر حفظ نقطة تصفير الإحصائيات في Firebase؛ لم نعلن نجاح العملية. '+String(error?.message||error).slice(0,180)});}
   }
@@ -11033,6 +11065,10 @@ ensureTelegramDefaults();
 // Startup must never move, hide, or delete service rows/categories. Imports require an explicit admin action.
 if(process.env.SADA_NETLIFY_FUNCTION!=='true')startGlobalPriceSyncScheduler();
 let ADMIN_DASHBOARD_CACHE={at:0,value:null,promise:null};
+function invalidatePersistedAdminDashboardSnapshot(){
+  try{const state=readJSON('stats_state.json',{});if(state&&Object.prototype.hasOwnProperty.call(state,'dashboardSnapshot')){delete state.dashboardSnapshot;writeJSON('stats_state.json',state);}}
+  catch(error){console.warn('[ADMIN_DASHBOARD_SNAPSHOT_INVALIDATE]',String(error?.message||error).slice(0,120));}
+}
 let ADMIN_DASHBOARD_RETRY_AFTER=0;
 let ADMIN_USERS_COUNT_CACHE={at:0,value:null};
 let ADMIN_PAYMENTS_CACHE={at:0,value:null,promise:null,limit:0};
