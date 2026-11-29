@@ -1,7 +1,7 @@
 {
   "appName": "صدى العراق",
   "version": "4.0",
-  "buildId": "SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.58-ROOT-CATALOG-STARTUP-WALLET-FIX",
+  "buildId": "SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.59-LIVE-CATALOG-VERSION-PICKER-FIX",
   "currency": "USD",
   "exchangeRate": 1250,
   "fixedRecharge": "5000 IQD = 4 USD",

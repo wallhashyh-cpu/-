@@ -46,7 +46,7 @@ function purgeCatalogServiceSnapshots(){
 purgeCatalogServiceSnapshots();
 const APP_NAME = 'صدى العراق';
 const APP_VERSION = '4.0';
-const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.58-ROOT-CATALOG-STARTUP-WALLET-FIX';
+const BUILD_ID = 'SADA-4.0-R21.48-PUBLIC-CAPTCHA-SESSION-RESTORE-FIX-AR-20261129-R21.59-LIVE-CATALOG-VERSION-PICKER-FIX';
 // Keep the owner's admin identity available after packaging, but store only a scrypt hash
 // in the project. Railway variables can still explicitly override this packaged credential.
 function loadBundledAdminAuth(){
@@ -7725,6 +7725,15 @@ async function routeAPI(req,res,urlObj){
     return json(res,200,{ok:true,buildId:BUILD_ID,storage:{persistentVolumeConfigured:DATA_IS_EXTERNAL,volumeMountConfigured:!!process.env.RAILWAY_VOLUME_MOUNT_PATH},firebase:{connection:firebaseDatabaseDiagnosticInfo(),services:{ok:servicesRead.ok,count:Object.keys(remoteServices).length,enabledCount,disabledCount,publicVisibleCount},categoryMeta:{ok:metaRead.ok,count:Object.keys(catalogObject(metaRead.value)).length},providerServices:{ok:providersRead.ok,count:Object.keys(catalogObject(providersRead.value)).length},catalogOrder:{ok:orderRead.ok,categories:Array.isArray(orderRead.value?.categories)?orderRead.value.categories.length:0},svcsVersion:{ok:versionRead.ok,present:versionRead.value!==null&&versionRead.value!==undefined},adminFreeServices:{ok:freeRead.ok,count:Object.keys(freeRows).length,markerRead:freeMarkerRead.ok}},serverCache:{services:Object.keys(localServices).length,categoryMeta:Object.keys(localMeta).length,providerServices:Object.keys(localProviders).length,catalogOrderCategories:Array.isArray(localCatalogSettings.catalogOrder?.categories)?localCatalogSettings.catalogOrder.categories.length:0,filesPresent:localStorageFiles,hydrated:CATALOG_FIREBASE_READY,lastHydration:CATALOG_HYDRATION_DIAGNOSTICS},readWarnings:[servicesRead,metaRead,providersRead,orderRead,versionRead,freeRead,freeMarkerRead].filter(x=>!x.ok).map(x=>String(x.error||'read_failed').slice(0,160))});
   }
 
+  if(p==='/api/catalog/version'&&req.method==='GET'){
+    // Public, non-sensitive marker. The browser polls this small token instead of
+    // downloading the whole catalog or making direct Firebase reads per session.
+    const catalogSettings=catalogObject(readJSON('catalog_settings.json',{}));
+    res.setHeader('Cache-Control','no-store, max-age=0');
+    res.setHeader('Pragma','no-cache');
+    return json(res,200,{ok:true,catalogVersion:String(catalogSettings.firebaseSvcsVersion??''),verifiedAt:catalogSettings.firebaseCatalogLastVerifiedAt||null,source:catalogSettings.firebaseSvcsVersion!==undefined?'firebase-verified-server-mirror':'uninitialized'});
+  }
+
   if(p==='/api/catalog/snapshot'&&req.method==='GET'){
     const role=isAdmin(req)?'admin':'public';
     const includeUnapproved=role==='admin'&&urlObj.searchParams.get('includeUnapprovedAutoImports')==='1';
@@ -7786,7 +7795,7 @@ async function routeAPI(req,res,urlObj){
           const displayServices=Object.fromEntries(Object.entries(projectedServices).map(([key,row])=>[key,role==='admin'?{...catalogDisplayServiceRow(row),fbKey:row.fbKey||key}:publicCatalogServiceRow(row,key)]).filter(([,row])=>!!row));
           const displayCategoryMeta=Object.fromEntries(Object.entries(categoryMeta).map(([key,meta])=>[key,role==='admin'?{...meta,name:decodeCatalogDisplayLabel(meta?.name,key)}:publicCategoryMetaRow(meta,key)]).filter(([,row])=>!!row));
           normalizedOrder.categories=Array.isArray(normalizedOrder.categories)?[...new Map(normalizedOrder.categories.map(name=>decodeCatalogDisplayLabel(name)).filter(Boolean).map(name=>[normalizeCatalogLabel(name),name]).filter(([key])=>key)).values()]:[];
-          return {ok:true,value:{services:displayServices,categoryMeta:displayCategoryMeta,catalogOrder:normalizedOrder,servicesCount:Object.keys(services).length,databaseServicesCount,publicVisibleCount,catalogHydrated:(CATALOG_FIREBASE_READY===true&&CATALOG_HYDRATION_DIAGNOSTICS.servicesRead===true)||catalogSeed?.fastCache===true,catalogEmptyUninitialized:catalogSeed?.emptyUninitialized===true,catalogRetryAfterMs:Number(catalogSeed?.retryAfterMs||0),freeServicesPending},source:'firebase',storage:'firebase+verified-server-cache',storageMode:'firebase',counts:{services:Object.keys(services).length,databaseServices:databaseServicesCount,publicVisible:publicVisibleCount,categories:Object.keys(categoryMeta).length},verifiedAt:nowISO(),warning:''};
+          return {ok:true,value:{services:displayServices,categoryMeta:displayCategoryMeta,catalogOrder:normalizedOrder,catalogVersion:String(catalogObject(readJSON('catalog_settings.json',{})).firebaseSvcsVersion??''),servicesCount:Object.keys(services).length,databaseServicesCount,publicVisibleCount,catalogHydrated:(CATALOG_FIREBASE_READY===true&&CATALOG_HYDRATION_DIAGNOSTICS.servicesRead===true)||catalogSeed?.fastCache===true,catalogEmptyUninitialized:catalogSeed?.emptyUninitialized===true,catalogRetryAfterMs:Number(catalogSeed?.retryAfterMs||0),freeServicesPending},source:'firebase',storage:'firebase+verified-server-cache',storageMode:'firebase',counts:{services:Object.keys(services).length,databaseServices:databaseServicesCount,publicVisible:publicVisibleCount,categories:Object.keys(categoryMeta).length},verifiedAt:nowISO(),warning:''};
         })();
         if(!force){CATALOG_SNAPSHOT_IN_FLIGHT.set(cacheKey,pending);ownsPending=true;}
       }
@@ -11412,6 +11421,28 @@ if(process.env.SADA_NETLIFY_FUNCTION==='true'){
       catalogRefreshTimer.unref?.();
     };
     queueCatalogRefresh(60_000);
+    const catalogVersionPollMs=Math.max(15_000,Math.min(120_000,Number(process.env.SADA_CATALOG_VERSION_POLL_MS)||30_000));
+    let catalogVersionPollInFlight=false,lastCatalogVersionPollWarning=0;
+    const pollFirebaseCatalogVersion=async()=>{
+      if(catalogVersionPollInFlight||SHUTDOWN_STARTED||!FIREBASE_DATABASE_URL)return;
+      catalogVersionPollInFlight=true;
+      try{
+        const remoteVersion=await firebaseGetJson('settings/svcsVersion',8_000);
+        if(remoteVersion===null||remoteVersion===undefined||String(remoteVersion).trim()==='')return;
+        const localSettings=catalogObject(readJSON('catalog_settings.json',{}));
+        const localVersion=String(localSettings.firebaseSvcsVersion??'');
+        if(String(remoteVersion)!==localVersion){
+          const refreshed=await ensureLocalServiceCatalogSeeded(true);
+          invalidateCatalogSnapshotCache();
+          console.info('[CATALOG_VERSION_CHANGED] Shared Firebase version detected; local mirror refreshed:',JSON.stringify({remoteVersion:String(remoteVersion),services:Number(refreshed?.count||0)}));
+        }
+      }catch(error){
+        if(Date.now()-lastCatalogVersionPollWarning>300_000){lastCatalogVersionPollWarning=Date.now();console.warn('[CATALOG_VERSION_POLL] Lightweight Firebase version check deferred:',String(error?.message||error).slice(0,160));}
+      }finally{catalogVersionPollInFlight=false;}
+    };
+    const catalogVersionTimer=setInterval(()=>{pollFirebaseCatalogVersion().catch(()=>{});},catalogVersionPollMs);
+    catalogVersionTimer.unref?.();
+    setTimeout(()=>pollFirebaseCatalogVersion().catch(()=>{}),12_000).unref?.();
   }
   if(!adminPasswordConfigured()) console.warn('SECURITY WARNING: Admin login is not configured. Set ADMIN_PASSWORD/ADMIN_PASSWORD_HASH or restore a valid bundled admin hash.');
   if(!process.env.SESSION_SECRET){
